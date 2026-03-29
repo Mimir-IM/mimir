@@ -102,28 +102,28 @@ dictionary YggPeerInfo {
 
 // ── Callback interfaces (implemented by Kotlin/Swift) ─────────────────────────
 
-/// Provides local user info and stores contact info received from peers.
+/// Provides local user info and stores contact info received from contacts.
 /// All methods are called from Rust connection tasks — must not block long.
 callback interface InfoProvider {
     /// Return our current contact info if it was updated after `since_time`,
     /// or null if nothing changed (so we skip sending an update).
     ContactInfo? get_my_info(i64 since_time);
 
-    /// Return the last known update timestamp for a peer's contact info.
+    /// Return the last known update timestamp for a contact's info.
     /// Used to send an efficient info request ("only send if newer than X").
     i64 get_contact_update_time(bytes pubkey);
 
-    /// Called when a peer sent us their updated contact info.
+    /// Called when a contact sent us their updated contact info.
     void update_contact_info(bytes pubkey, ContactInfo info);
 
     /// Return the directory path where file attachments are stored.
     /// Used when a received message includes a file payload to be saved.
     string get_files_dir();
 
-    /// Return permission flags for a peer.
+    /// Return permission flags for a contact.
     /// 0 = unknown/stranger (only contact requests allowed),
     /// 1 = contact (full messaging allowed).
-    i32 get_peer_flags(bytes pubkey);
+    i32 get_contact_flags(bytes pubkey);
 };
 
 /// Receives P2P networking events. All callbacks are invoked from Rust
@@ -132,12 +132,12 @@ callback interface PeerEventListener {
     /// Yggdrasil overlay network came online (first peer) or went offline (last peer).
     void on_connectivity_changed(boolean is_online);
 
-    /// Mutual authentication succeeded; peer is ready to exchange messages.
-    void on_peer_connected(bytes pubkey, string address);
+    /// Mutual authentication succeeded; contact is ready to exchange messages.
+    void on_contact_connected(bytes pubkey, string address);
 
-    /// Connection to peer closed.
-    /// `dead_peer` = true if we detected the peer was unreachable (no pong).
-    void on_peer_disconnected(bytes pubkey, string address, boolean dead_peer);
+    /// Connection to contact closed.
+    /// `dead_contact` = true if we detected the contact was unreachable (no pong).
+    void on_contact_disconnected(bytes pubkey, string address, boolean dead_contact);
 
     /// A text/file message arrived from `pubkey`.
     ///
@@ -156,17 +156,17 @@ callback interface PeerEventListener {
         bytes  data
     );
 
-    /// The peer acknowledged receipt of our message with the given guid.
+    /// The contact acknowledged receipt of our message with the given guid.
     void on_message_delivered(bytes pubkey, i64 guid);
 
-    /// Peer is calling us.
+    /// Contact is calling us.
     void on_incoming_call(bytes pubkey);
 
     /// Call state changed (Calling, InCall, Hangup, …).
     /// `pubkey` is null only for Idle status.
     void on_call_status_changed(CallStatus status, bytes? pubkey);
 
-    /// Raw audio packet from peer during an active call.
+    /// Raw audio packet from contact during an active call.
     /// Passed through directly to the audio subsystem (stays in Kotlin/Swift
     /// until audio moves to Rust in a later phase).
     void on_call_packet(bytes pubkey, bytes data);
@@ -194,7 +194,7 @@ callback interface PeerEventListener {
         string  file_path
     );
 
-    /// A contact (friend) request arrived from a peer.
+    /// A contact (friend) request arrived from a remote user.
     /// Includes the sender's profile info so it can be displayed in the UI.
     void on_contact_request(
         bytes    pubkey,
@@ -354,8 +354,8 @@ interface PeerNode {
     void announce_to_trackers();
 
     /// Queue a message for delivery to `pubkey`.
-    /// The connection must already exist (was established via connect_to_peer
-    /// or an inbound connection triggered on_peer_connected).
+    /// The connection must already exist (was established via connect_to_contact
+    /// or an inbound connection triggered on_contact_connected).
     ///
     /// For text (msg_type 0 or 2): pass message content as `data`.
     /// For image/file (msg_type 1 or 3): pass only the JSON metadata as `data`.
@@ -372,9 +372,9 @@ interface PeerNode {
     );
 
     /// Open an outbound connection to `pubkey`.
-    /// Returns immediately; on_peer_connected fires when auth completes.
+    /// Returns immediately; on_contact_connected fires when auth completes.
     [Throws=MimirError]
-    void connect_to_peer(bytes pubkey);
+    void connect_to_contact(bytes pubkey);
 
     /// Send a contact (friend) request to `pubkey` with an introductory message.
     /// The sender's profile info is automatically attached.
@@ -385,17 +385,17 @@ interface PeerNode {
     [Throws=MimirError]
     void send_contact_response(bytes pubkey, boolean accepted);
 
-    /// Request a file from a connected peer.
+    /// Request a file from a connected contact.
     ///
     /// `name` is the random filename from the message metadata.
     /// `hash` is the SHA-256 hex hash for verification.
-    /// The peer will stream the file back as a FILE_RESPONSE delivered
+    /// The contact will stream the file back as a FILE_RESPONSE delivered
     /// through `on_message_received` with msg_type = 4001.
     [Throws=MimirError]
     void request_file(bytes pubkey, i64 guid, string name, string hash, i64 size);
 
     /// Close the connection to `pubkey` (if any).
-    void disconnect_peer(bytes pubkey);
+    void disconnect_contact(bytes pubkey);
 
     /// Initiate an outgoing call to `pubkey`.
     [Throws=MimirError]

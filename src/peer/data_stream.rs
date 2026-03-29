@@ -1,8 +1,8 @@
 //! Persistent data stream for large file/image transfers.
 //!
-//! Each peer pair has one data stream per direction:
-//!   - A *send* data stream opened by this peer to the remote (writes file frames)
-//!   - A *recv* data stream opened by the remote to us  (reads file frames, fires callbacks)
+//! Each contact pair has one data stream per direction:
+//!   - A *send* data stream opened by us to the remote (writes file frames)
+//!   - A *recv* data stream opened by the remote to us (reads file frames, fires callbacks)
 //!
 //! Wire format — one frame per file, back-to-back on the stream:
 //!   [guid      : i64]
@@ -48,7 +48,7 @@ pub fn encode_data_frame(
     buf
 }
 
-/// Runs in its own tokio task.  Reads file frames from the remote peer's
+/// Runs in its own tokio task.  Reads file frames from the remote contact's
 /// send-data stream indefinitely and fires callbacks for each one.
 ///
 /// For FILE_RESPONSE frames, file bytes are streamed directly to a temp file
@@ -60,13 +60,13 @@ pub fn encode_data_frame(
 /// Exits when the stream closes or a read error occurs.
 pub async fn data_recv_task(
     conn: Arc<AsyncConn>,
-    peer_key: [u8; 32],
+    contact_key: [u8; 32],
     event_cb: Arc<dyn PeerEventListener>,
     info_cb: Arc<dyn InfoProvider>,
     ctrl_write_txs: Arc<Mutex<HashMap<[u8; 32], mpsc::UnboundedSender<Vec<u8>>>>>,
     pending_file_sizes: Arc<Mutex<HashMap<String, i64>>>,
 ) {
-    let address = hex::encode(peer_key);
+    let address = hex::encode(contact_key);
     loop {
         // ── Read frame header ──────────────────────────────────────────────
         let guid = match read_i64(&conn).await {
@@ -122,7 +122,7 @@ pub async fn data_recv_task(
         // ── FILE_RESPONSE: stream to disk ────────────────────────────────────
         if msg_type == MSG_TYPE_FILE_RESPONSE {
             let delivered = recv_file_to_disk(
-                &conn, &peer_key, &address, guid, reply_to, send_time, edit_time,
+                &conn, &contact_key, &address, guid, reply_to, send_time, edit_time,
                 msg_type, data_size, &event_cb, &info_cb, &pending_file_sizes,
             ).await;
 
@@ -143,7 +143,7 @@ pub async fn data_recv_task(
                     Ok(chunk) => {
                         data.extend_from_slice(&chunk);
                         event_cb.on_file_receive_progress(
-                            peer_key.to_vec(),
+                            contact_key.to_vec(),
                             guid,
                             data.len() as i64,
                             data_size,
@@ -157,7 +157,7 @@ pub async fn data_recv_task(
             }
 
             event_cb.on_message_received(
-                peer_key.to_vec(),
+                contact_key.to_vec(),
                 guid, reply_to, send_time, edit_time, msg_type,
                 data,
             );
@@ -168,7 +168,7 @@ pub async fn data_recv_task(
         ok_frame[..16].copy_from_slice(&build_header(MSG_TYPE_OK, 8));
         ok_frame[16..].copy_from_slice(&guid.to_be_bytes());
         if let Ok(map) = ctrl_write_txs.lock() {
-            if let Some(tx) = map.get(&peer_key) {
+            if let Some(tx) = map.get(&contact_key) {
                 let _ = tx.send(ok_frame);
             } else {
                 tracing::warn!("Data recv from {}: no control write channel for ACK", &address);
@@ -196,7 +196,7 @@ enum FileRecvResult {
 /// 4. Call on_file_received with the file path.
 async fn recv_file_to_disk(
     conn: &Arc<AsyncConn>,
-    peer_key: &[u8; 32],
+    contact_key: &[u8; 32],
     address: &str,
     guid: i64,
     reply_to: i64,
@@ -313,7 +313,7 @@ async fn recv_file_to_disk(
                 }
                 bytes_written += chunk.len() as i64;
                 event_cb.on_file_receive_progress(
-                    peer_key.to_vec(),
+                    contact_key.to_vec(),
                     guid,
                     header_size + bytes_written, // total progress including meta header
                     data_size,
@@ -343,7 +343,7 @@ async fn recv_file_to_disk(
 
     // ── Deliver via on_file_received ─────────────────────────────────────
     event_cb.on_file_received(
-        peer_key.to_vec(),
+        contact_key.to_vec(),
         guid, reply_to, send_time, edit_time, msg_type,
         meta_str,
         temp_path,

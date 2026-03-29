@@ -1,20 +1,20 @@
 use crate::types::{CallStatus, ContactInfo, MemberInfoData};
 
-/// Provides local user info and stores contact info received from peers.
+/// Provides local user info and stores contact info received from contacts.
 /// All methods are called from Rust connection tasks — must return quickly.
 pub trait InfoProvider: Send + Sync {
     /// Return our current contact info if updated after `since_time`, else None.
     fn get_my_info(&self, since_time: i64) -> Option<ContactInfo>;
-    /// Return the last known update timestamp for a peer's contact info.
+    /// Return the last known update timestamp for a contact's info.
     fn get_contact_update_time(&self, pubkey: Vec<u8>) -> i64;
-    /// Called when a peer sent us their updated contact info.
+    /// Called when a contact sent us their updated contact info.
     fn update_contact_info(&self, pubkey: Vec<u8>, info: ContactInfo);
     /// Return the directory path where file attachments are stored.
     fn get_files_dir(&self) -> String;
-    /// Return permission flags for a peer.
+    /// Return permission flags for a contact.
     /// 0 = unknown/stranger (only contact requests allowed),
     /// 1 = contact (full messaging allowed).
-    fn get_peer_flags(&self, pubkey: Vec<u8>) -> i32;
+    fn get_contact_flags(&self, pubkey: Vec<u8>) -> i32;
 }
 
 /// Receives P2P networking events. All callbacks are invoked from Rust
@@ -23,8 +23,8 @@ pub trait PeerEventListener: Send + Sync {
     /// Fired when the Yggdrasil overlay network goes online (first peer connects)
     /// or offline (last peer disconnects).  Use this to show the connectivity badge.
     fn on_connectivity_changed(&self, is_online: bool);
-    fn on_peer_connected(&self, pubkey: Vec<u8>, address: String);
-    fn on_peer_disconnected(&self, pubkey: Vec<u8>, address: String, dead_peer: bool);
+    fn on_contact_connected(&self, pubkey: Vec<u8>, address: String);
+    fn on_contact_disconnected(&self, pubkey: Vec<u8>, address: String, dead_contact: bool);
     fn on_message_received(
         &self,
         pubkey: Vec<u8>,
@@ -56,7 +56,7 @@ pub trait PeerEventListener: Send + Sync {
         meta_json: String,
         file_path: String,
     );
-    /// A contact request arrived from a peer.
+    /// A contact request arrived from a remote user.
     fn on_contact_request(&self, pubkey: Vec<u8>, message: String, nickname: String, info: String, avatar: Option<Vec<u8>>);
     /// A contact response arrived (accepted or rejected).
     fn on_contact_response(&self, pubkey: Vec<u8>, accepted: bool);

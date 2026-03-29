@@ -1,9 +1,9 @@
-//! Per-peer async connection handler.
+//! Per-contact async connection handler.
 //!
 //! Each P2P connection (inbound or outbound) is driven by a single tokio task
 //! spawned from PeerManager.  The task:
 //!   1. Runs the mutual-auth handshake (linear, no select! during auth).
-//!   2. Registers an outgoing-command channel in the shared peers map.
+//!   2. Registers an outgoing-command channel in the shared contacts map.
 //!   3. Enters the message loop: reader sub-task + writer sub-task +
 //!      control loop that select!s between incoming frames, outgoing
 //!      commands, and the keep-alive ping timer.
@@ -45,7 +45,7 @@ const CALL_PING_INTERVAL: Duration = Duration::from_millis(2000);
 const PING_TIMEOUT: Duration = Duration::from_secs(7);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(600);      // 10 min — no call in progress
 const CALL_IDLE_TIMEOUT: Duration = Duration::from_millis(3500); // InCall only: audio must flow
-const CALL_WAIT_TIMEOUT: Duration = Duration::from_secs(60);  // Calling/Receiving: wait for answer
+const CALL_RING_TIMEOUT: Duration = Duration::from_secs(30);  // Calling: auto-hangup if callee doesn't answer
 
 // ── Commands sent from PeerNode into a connection task ────────────────────────
 
@@ -66,7 +66,7 @@ pub enum OutgoingCmd {
     ContactResponse { accepted: bool },
     FileRequest { guid: i64, name: String, hash: String, size: i64 },
     Disconnect,
-    /// Sent by register_peer when a newer connection replaces this one.
+    /// Sent by register_contact when a newer connection replaces this one.
     /// Causes the loop to exit cleanly WITHOUT firing the HANGUP callback,
     /// so the Android side can retry the call on the new connection.
     Replaced,
@@ -86,7 +86,7 @@ pub struct ConnContext {
     /// Populated right after auth; removed when the message loop exits.
     /// Used by the accept loop to identify the sender of incoming data streams.
     pub eph_to_perm: Arc<Mutex<HashMap<[u8; 32], [u8; 32]>>>,
-    /// Maps permanent peer key → control-stream write channel.
+    /// Maps permanent contact key → control-stream write channel.
     /// Allows data_recv_task to send MSG_TYPE_OK acknowledgements back over
     /// the control stream after a large file is fully received.
     pub ctrl_write_txs: Arc<Mutex<HashMap<[u8; 32], mpsc::UnboundedSender<Vec<u8>>>>>,
@@ -99,7 +99,7 @@ pub struct ConnContext {
 // ── Entry points ──────────────────────────────────────────────────────────────
 
 /// Drive an **inbound** connection to completion.
-/// Returns the peer's pubkey and an outgoing-command sender on success.
+/// Returns the contact's pubkey and an outgoing-command sender on success.
 pub async fn run_inbound(conn: Arc<AsyncConn>, ctx: Arc<ConnContext>) -> Option<([u8; 32], mpsc::UnboundedSender<OutgoingCmd>)> {
     let auth_result = tokio::time::timeout(
         AUTH_TIMEOUT,
@@ -108,9 +108,9 @@ pub async fn run_inbound(conn: Arc<AsyncConn>, ctx: Arc<ConnContext>) -> Option<
         .await;
 
     match auth_result {
-        Ok(Ok(peer_key)) => {
-            // Peer's ephemeral Yggdrasil routing key (used to open/accept data streams).
-            let peer_eph: [u8; 32] = match conn.public_key().try_into() {
+        Ok(Ok(contact_key)) => {
+            // Contact's ephemeral Yggdrasil routing key (used to open/accept data streams).
+            let contact_eph: [u8; 32] = match conn.public_key().try_into() {
                 Ok(k) => k,
                 Err(_) => {
                     tracing::warn!("Inbound: unexpected eph key length");
@@ -120,34 +120,34 @@ pub async fn run_inbound(conn: Arc<AsyncConn>, ctx: Arc<ConnContext>) -> Option<
 
             // Register eph→perm before opening the data stream so the accept
             // loop can identify us when our send-data stream arrives there.
-            ctx.eph_to_perm.lock().unwrap().insert(peer_eph, peer_key);
+            ctx.eph_to_perm.lock().unwrap().insert(contact_eph, contact_key);
 
-            // Open our persistent send-data stream to this peer (same port,
+            // Open our persistent send-data stream to this contact (same port,
             // new stream on the same underlying Yggdrasil session).
-            let send_data_conn = match ctx.node.connect(&peer_eph, ctx.peer_port).await {
+            let send_data_conn = match ctx.node.connect(&contact_eph, ctx.peer_port).await {
                 Ok(c) => Arc::new(c),
                 Err(e) => {
                     tracing::warn!("Inbound: failed to open data stream to {}: {}",
-                               hex::encode(peer_key), e);
-                    ctx.eph_to_perm.lock().unwrap().remove(&peer_eph);
+                               hex::encode(contact_key), e);
+                    ctx.eph_to_perm.lock().unwrap().remove(&contact_eph);
                     return None;
                 }
             };
             // Mark this stream as a data stream.
             if send_data_conn.write(&[STREAM_ROLE_DATA]).await.is_err() {
                 tracing::warn!("Inbound: failed to write data stream role byte");
-                ctx.eph_to_perm.lock().unwrap().remove(&peer_eph);
+                ctx.eph_to_perm.lock().unwrap().remove(&contact_eph);
                 return None;
             }
 
             // Create the control-stream write channel here (before spawning)
             // so data_recv_task can find it in ctrl_write_txs immediately.
             let (write_tx, write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-            ctx.ctrl_write_txs.lock().unwrap().insert(peer_key, write_tx.clone());
+            ctx.ctrl_write_txs.lock().unwrap().insert(contact_key, write_tx.clone());
 
             let (tx, rx) = mpsc::unbounded_channel();
-            tokio::spawn(message_loop(conn, send_data_conn, peer_key, write_tx, write_rx, rx, ctx));
-            Some((peer_key, tx))
+            tokio::spawn(message_loop(conn, send_data_conn, contact_key, write_tx, write_rx, rx, ctx));
+            Some((contact_key, tx))
         }
         Ok(Err(e)) => {
             tracing::warn!("Inbound auth failed: {}", e);
@@ -162,7 +162,7 @@ pub async fn run_inbound(conn: Arc<AsyncConn>, ctx: Arc<ConnContext>) -> Option<
 
 /// Drive an **outbound** connection to completion.
 /// Returns the outgoing-command sender on success.
-pub async fn run_outbound(conn: Arc<AsyncConn>, peer_key: [u8; 32], ctx: Arc<ConnContext>) -> Option<mpsc::UnboundedSender<OutgoingCmd>> {
+pub async fn run_outbound(conn: Arc<AsyncConn>, contact_key: [u8; 32], ctx: Arc<ConnContext>) -> Option<mpsc::UnboundedSender<OutgoingCmd>> {
     // Write the control-stream role byte before the auth handshake.
     // The inbound accept loop reads this first to distinguish control from data streams.
     if conn.write(&[STREAM_ROLE_CONTROL]).await.is_err() {
@@ -172,14 +172,14 @@ pub async fn run_outbound(conn: Arc<AsyncConn>, peer_key: [u8; 32], ctx: Arc<Con
 
     let auth_result = tokio::time::timeout(
         AUTH_TIMEOUT,
-        auth_outbound(&conn, &ctx, &peer_key),
+        auth_outbound(&conn, &ctx, &contact_key),
     )
         .await;
 
     match auth_result {
         Ok(Ok(())) => {
-            // Peer's ephemeral key = the routing key we used to connect.
-            let peer_eph: [u8; 32] = match conn.public_key().try_into() {
+            // Contact's ephemeral key = the routing key we used to connect.
+            let contact_eph: [u8; 32] = match conn.public_key().try_into() {
                 Ok(k) => k,
                 Err(_) => {
                     tracing::warn!("Outbound: unexpected eph key length");
@@ -188,38 +188,38 @@ pub async fn run_outbound(conn: Arc<AsyncConn>, peer_key: [u8; 32], ctx: Arc<Con
             };
 
             // Register eph→perm before opening the data stream.
-            ctx.eph_to_perm.lock().unwrap().insert(peer_eph, peer_key);
+            ctx.eph_to_perm.lock().unwrap().insert(contact_eph, contact_key);
 
             // Open our persistent send-data stream (same port, new stream on
             // the same underlying Yggdrasil session).
-            let send_data_conn = match ctx.node.connect(&peer_eph, ctx.peer_port).await {
+            let send_data_conn = match ctx.node.connect(&contact_eph, ctx.peer_port).await {
                 Ok(c) => Arc::new(c),
                 Err(e) => {
                     tracing::warn!("Outbound: failed to open data stream to {}: {}",
-                               hex::encode(peer_key), e);
-                    ctx.eph_to_perm.lock().unwrap().remove(&peer_eph);
+                               hex::encode(contact_key), e);
+                    ctx.eph_to_perm.lock().unwrap().remove(&contact_eph);
                     return None;
                 }
             };
             if send_data_conn.write(&[STREAM_ROLE_DATA]).await.is_err() {
                 tracing::warn!("Outbound: failed to write data stream role byte");
-                ctx.eph_to_perm.lock().unwrap().remove(&peer_eph);
+                ctx.eph_to_perm.lock().unwrap().remove(&contact_eph);
                 return None;
             }
 
             let (write_tx, write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-            ctx.ctrl_write_txs.lock().unwrap().insert(peer_key, write_tx.clone());
+            ctx.ctrl_write_txs.lock().unwrap().insert(contact_key, write_tx.clone());
 
             let (tx, rx) = mpsc::unbounded_channel();
-            tokio::spawn(message_loop(conn, send_data_conn, peer_key, write_tx, write_rx, rx, ctx));
+            tokio::spawn(message_loop(conn, send_data_conn, contact_key, write_tx, write_rx, rx, ctx));
             Some(tx)
         }
         Ok(Err(e)) => {
-            tracing::warn!("Outbound auth to {} failed: {}", hex::encode(peer_key), e);
+            tracing::warn!("Outbound auth to {} failed: {}", hex::encode(contact_key), e);
             None
         }
         Err(_) => {
-            tracing::warn!("Outbound auth to {} timed out", hex::encode(peer_key));
+            tracing::warn!("Outbound auth to {} timed out", hex::encode(contact_key));
             None
         }
     }
@@ -227,7 +227,7 @@ pub async fn run_outbound(conn: Arc<AsyncConn>, peer_key: [u8; 32], ctx: Arc<Con
 
 // ── Auth handshakes ───────────────────────────────────────────────────────────
 
-/// Inbound mutual auth handshake.  Returns the peer's public key.
+/// Inbound mutual auth handshake.  Returns the contact's public key.
 ///
 /// Flow (inbound perspective):
 ///   recv Hello  → send Challenge  → recv ChallengeAnswer → verify → send OK
@@ -293,9 +293,9 @@ async fn auth_inbound(conn: &AsyncConn, ctx: &ConnContext) -> Result<[u8; 32], M
 /// Flow (outbound perspective):
 ///   send Hello → recv Challenge → sign → send ChallengeAnswer → recv OK
 ///   send Challenge2 → recv ChallengeAnswer2 → verify → send OK
-async fn auth_outbound(conn: &AsyncConn, ctx: &ConnContext, peer_key: &[u8; 32]) -> Result<(), MimirError> {
+async fn auth_outbound(conn: &AsyncConn, ctx: &ConnContext, contact_key: &[u8; 32]) -> Result<(), MimirError> {
     // Step 1: send Hello
-    write_hello(conn, &ctx.our_pubkey, peer_key, ctx.client_id).await?;
+    write_hello(conn, &ctx.our_pubkey, contact_key, ctx.client_id).await?;
 
     // Step 2: receive Challenge from server
     let header = read_header(conn).await?;
@@ -331,7 +331,7 @@ async fn auth_outbound(conn: &AsyncConn, ctx: &ConnContext, peer_key: &[u8; 32])
         )));
     }
     let answer2 = read_challenge_answer(conn).await?;
-    crate::crypto::verify(peer_key, &challenge2, &answer2)?;
+    crate::crypto::verify(contact_key, &challenge2, &answer2)?;
 
     // Step 7: send final OK — server is authenticated
     write_ok(conn, 0).await?;
@@ -346,28 +346,28 @@ async fn auth_outbound(conn: &AsyncConn, ctx: &ConnContext, peer_key: &[u8; 32])
 async fn message_loop(
     conn: Arc<AsyncConn>,
     send_data_conn: Arc<AsyncConn>,
-    peer_key: [u8; 32],
+    contact_key: [u8; 32],
     write_tx: mpsc::UnboundedSender<Vec<u8>>,
     write_rx: mpsc::UnboundedReceiver<Vec<u8>>,
     mut cmd_rx: mpsc::UnboundedReceiver<OutgoingCmd>,
     ctx: Arc<ConnContext>,
 ) {
-    let address = hex::encode(peer_key);
+    let address = hex::encode(contact_key);
 
-    // Resolve the peer's ephemeral key (for eph_to_perm cleanup on exit).
+    // Resolve the contact's ephemeral key (for eph_to_perm cleanup on exit).
     // public_key() returns the stored key — safe to call even after close.
-    let peer_eph: [u8; 32] = conn.public_key()
+    let contact_eph: [u8; 32] = conn.public_key()
         .try_into()
         .unwrap_or([0u8; 32]);
 
-    ctx.event_cb.on_peer_connected(peer_key.to_vec(), address.clone());
+    ctx.event_cb.on_contact_connected(contact_key.to_vec(), address.clone());
 
-    // Check permission flags for this peer.
-    let mut peer_flags = ctx.info_cb.get_peer_flags(peer_key.to_vec());
+    // Check permission flags for this contact.
+    let mut contact_flags = ctx.info_cb.get_contact_flags(contact_key.to_vec());
 
-    // Request peer's contact info once, right after auth — only if allowed.
-    if peer_flags > 0 {
-        let since = ctx.info_cb.get_contact_update_time(peer_key.to_vec());
+    // Request contact's info once, right after auth — only if allowed.
+    if contact_flags > 0 {
+        let since = ctx.info_cb.get_contact_update_time(contact_key.to_vec());
         let _ = write_info_request(&conn, since as i64).await;
     }
 
@@ -380,7 +380,7 @@ async fn message_loop(
 
     tokio::spawn(reader_task(read_conn, frame_tx));
     tokio::spawn(writer_task(write_conn, write_rx));
-    tokio::spawn(data_sender_task(Arc::clone(&send_data_conn), data_write_rx, peer_key, Arc::clone(&ctx.event_cb)));
+    tokio::spawn(data_sender_task(Arc::clone(&send_data_conn), data_write_rx, contact_key, Arc::clone(&ctx.event_cb)));
 
     // Control state
     let mut call_status = CallStatus::Idle;
@@ -391,21 +391,20 @@ async fn message_loop(
     ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let _ = ping_interval.tick().await; // consume the immediate first tick
 
-    let mut dead_peer = false;
+    let mut dead_contact = false;
+    let mut call_ring_start: Option<Instant> = None;
 
     'main: loop {
         // Dynamic ping interval and idle timeout based on call state.
         //
-        // InCall:           3.5 s  — audio packets must flow (last_pong OR last_activity)
-        // Calling/Receiving: 60 s  — waiting for answer; only pong counts (no audio yet)
-        // No call:          10 min — normal keep-alive via last_activity
+        // InCall:    3.5 s  — audio packets must flow (last_pong OR last_activity)
+        // No call:  10 min  — normal keep-alive via last_activity
         //
-        // Note: PING_TIMEOUT (7 s after unanswered ping) catches truly dead connections
-        // well before CALL_WAIT_TIMEOUT fires, so 60 s is just a safety net.
+        // Calling/Receiving use the normal idle timeout; PING_TIMEOUT (7 s) catches
+        // dead connections, and CALL_RING_TIMEOUT (30 s) handles unanswered calls.
         let is_in_call = matches!(call_status, CallStatus::Calling | CallStatus::InCall | CallStatus::Receiving);
         let (idle_timeout, last_act) = match call_status {
             CallStatus::InCall => (CALL_IDLE_TIMEOUT, last_pong.max(last_activity)),
-            CallStatus::Calling | CallStatus::Receiving => (CALL_WAIT_TIMEOUT, last_pong),
             _ => (IDLE_TIMEOUT, last_activity),
         };
         let ping_deadline = if is_in_call { CALL_PING_INTERVAL } else { PING_INTERVAL };
@@ -413,21 +412,36 @@ async fn message_loop(
         // Check timeouts before blocking
         let now = Instant::now();
         if now.duration_since(last_act) >= idle_timeout {
-            tracing::info!("Peer {} idle timeout", &address);
-            dead_peer = true;
+            tracing::info!("Contact {} idle timeout", &address);
+            dead_contact = true;
             break 'main;
+        }
+        // Ring timeout: auto-hangup if we've been in Calling state too long.
+        if let Some(ring_start) = call_ring_start {
+            if matches!(call_status, CallStatus::Calling)
+                && now.duration_since(ring_start) >= CALL_RING_TIMEOUT
+            {
+                tracing::info!("Contact {} ring timeout after {:?}", &address, CALL_RING_TIMEOUT);
+                call_status = CallStatus::Idle;
+                call_ring_start = None;
+                ctx.event_cb.on_call_status_changed(CallStatus::Hangup, Some(contact_key.to_vec()));
+                // Send hangup so callee stops ringing too
+                if let Ok(bytes) = encode_call_hangup() {
+                    let _ = write_tx.send(bytes);
+                }
+            }
         }
         if let Some(sent) = last_ping_sent {
             if sent > last_pong && now.duration_since(sent) >= PING_TIMEOUT {
-                tracing::warn!("Peer {} pong timeout", &address);
-                dead_peer = true;
+                tracing::warn!("Contact {} pong timeout", &address);
+                dead_contact = true;
                 break 'main;
             }
         }
 
         // Time until the next loop iteration must run.
         // If there is an unanswered ping, wake up after PING_TIMEOUT so the
-        // check at the top of the loop can declare the peer dead.
+        // check at the top of the loop can declare the contact dead.
         // Otherwise, schedule the next outgoing ping after ping_deadline.
         let ping_pending = last_ping_sent
             .map_or(false, |sent| last_pong < sent);
@@ -440,6 +454,8 @@ async fn message_loop(
         };
         let until_ping = next_wake.saturating_duration_since(now);
 
+        let prev_call_status = call_status.clone();
+
         tokio::select! {
             // Incoming frame from the reader task
             frame = frame_rx.recv() => {
@@ -450,7 +466,7 @@ async fn message_loop(
                             last_activity = Instant::now();
                         }
                         if let Err(e) = handle_incoming(
-                            f, &peer_key, &ctx, &write_tx, &data_write_tx, &mut call_status, &mut last_pong, &mut peer_flags,
+                            f, &contact_key, &ctx, &write_tx, &data_write_tx, &mut call_status, &mut last_pong, &mut contact_flags,
                         ).await {
                             tracing::error!("Error handling frame from {}: {}", &address, e);
                             break 'main;
@@ -468,7 +484,7 @@ async fn message_loop(
                 match cmd {
                     Some(OutgoingCmd::Disconnect) | None => break 'main,
                     Some(OutgoingCmd::Replaced) => {
-                        // A newer connection to this peer has taken over.
+                        // A newer connection to this contact has taken over.
                         // Exit cleanly without firing HANGUP so the Android side
                         // can retry the call on the new connection.
                         call_status = CallStatus::Idle;
@@ -477,7 +493,7 @@ async fn message_loop(
                     Some(c) => {
                         if let Err(e) = handle_outgoing(
                             c, &write_tx, &data_write_tx, &mut call_status,
-                            &ctx, &peer_key, &mut last_pong,
+                            &ctx, &contact_key, &mut last_pong,
                         ).await {
                             tracing::error!("Error sending to {}: {}", &address, e);
                             break 'main;
@@ -501,39 +517,48 @@ async fn message_loop(
                 }
             }
         }
+
+        // Track ring timeout: set when entering Calling, clear when leaving.
+        if call_status != prev_call_status {
+            if matches!(call_status, CallStatus::Calling) {
+                call_ring_start = Some(Instant::now());
+            } else {
+                call_ring_start = None;
+            }
+        }
     }
 
     conn.close().await;
     send_data_conn.close().await;
 
-    // Clean up per-peer maps now that this connection is gone.
-    if peer_eph != [0u8; 32] {
-        ctx.eph_to_perm.lock().unwrap().remove(&peer_eph);
+    // Clean up per-contact maps now that this connection is gone.
+    if contact_eph != [0u8; 32] {
+        ctx.eph_to_perm.lock().unwrap().remove(&contact_eph);
     }
-    ctx.ctrl_write_txs.lock().unwrap().remove(&peer_key);
+    ctx.ctrl_write_txs.lock().unwrap().remove(&contact_key);
 
     // Notify call hangup if a call was in progress.
     if !matches!(call_status, CallStatus::Idle) {
-        ctx.event_cb.on_call_status_changed(CallStatus::Hangup, Some(peer_key.to_vec()));
+        ctx.event_cb.on_call_status_changed(CallStatus::Hangup, Some(contact_key.to_vec()));
     }
-    ctx.event_cb.on_peer_disconnected(peer_key.to_vec(), address, dead_peer);
+    ctx.event_cb.on_contact_disconnected(contact_key.to_vec(), address, dead_contact);
 }
 
 // ── Incoming frame handling ───────────────────────────────────────────────────
 
 /// Dispatch a fully-parsed incoming frame.
 ///
-/// `peer_flags` is re-queried after contact request/response events so that
+/// `contact_flags` is re-queried after contact request/response events so
 /// permission changes take effect immediately on the live connection.
 async fn handle_incoming(
     frame: IncomingFrame,
-    peer_key: &[u8; 32],
+    contact_key: &[u8; 32],
     ctx: &ConnContext,
     write_tx: &mpsc::UnboundedSender<Vec<u8>>,
     data_write_tx: &mpsc::UnboundedSender<(i64, Vec<u8>)>,
     call_status: &mut CallStatus,
     last_pong: &mut Instant,
-    peer_flags: &mut i32,
+    contact_flags: &mut i32,
 ) -> Result<(), MimirError> {
     match frame {
         IncomingFrame::Ping => {
@@ -546,8 +571,8 @@ async fn handle_incoming(
         }
 
         IncomingFrame::Message(msg) => {
-            if *peer_flags <= 0 {
-                tracing::debug!("Dropping message from non-contact {}", hex::encode(peer_key));
+            if *contact_flags <= 0 {
+                tracing::debug!("Dropping message from non-contact {}", hex::encode(contact_key));
                 return Ok(());
             }
             // Acknowledge receipt.
@@ -556,7 +581,7 @@ async fn handle_incoming(
                 .map_err(|_| MimirError::Io("write channel closed".to_string()))?;
 
             ctx.event_cb.on_message_received(
-                peer_key.to_vec(),
+                contact_key.to_vec(),
                 msg.guid,
                 msg.reply_to,
                 msg.send_time,
@@ -568,13 +593,13 @@ async fn handle_incoming(
 
         IncomingFrame::Ok(id) => {
             if id != 0 {
-                ctx.event_cb.on_message_delivered(peer_key.to_vec(), id);
+                ctx.event_cb.on_message_delivered(contact_key.to_vec(), id);
             }
         }
 
         IncomingFrame::InfoRequest(since) => {
-            if *peer_flags <= 0 {
-                tracing::debug!("Ignoring info request from non-contact {}", hex::encode(peer_key));
+            if *contact_flags <= 0 {
+                tracing::debug!("Ignoring info request from non-contact {}", hex::encode(contact_key));
                 return Ok(());
             }
             let info = ctx.info_cb.get_my_info(since);
@@ -592,11 +617,11 @@ async fn handle_incoming(
         }
 
         IncomingFrame::InfoResponse(r) => {
-            if *peer_flags <= 0 {
-                tracing::debug!("Ignoring info response from non-contact {}", hex::encode(peer_key));
+            if *contact_flags <= 0 {
+                tracing::debug!("Ignoring info response from non-contact {}", hex::encode(contact_key));
                 return Ok(());
             }
-            ctx.info_cb.update_contact_info(peer_key.to_vec(), ContactInfo {
+            ctx.info_cb.update_contact_info(contact_key.to_vec(), ContactInfo {
                 nickname: r.nickname,
                 info: r.info,
                 avatar: r.avatar,
@@ -606,47 +631,47 @@ async fn handle_incoming(
 
         IncomingFrame::ContactRequest(req) => {
             ctx.event_cb.on_contact_request(
-                peer_key.to_vec(),
+                contact_key.to_vec(),
                 req.message,
                 req.nickname,
                 req.info,
                 req.avatar,
             );
             // Re-query flags in case the app auto-accepts or creates the contact.
-            *peer_flags = ctx.info_cb.get_peer_flags(peer_key.to_vec());
+            *contact_flags = ctx.info_cb.get_contact_flags(contact_key.to_vec());
         }
 
         IncomingFrame::ContactResponse(accepted) => {
-            ctx.event_cb.on_contact_response(peer_key.to_vec(), accepted);
+            ctx.event_cb.on_contact_response(contact_key.to_vec(), accepted);
             // Re-query flags — if accepted, the app will have created the contact.
-            *peer_flags = ctx.info_cb.get_peer_flags(peer_key.to_vec());
+            *contact_flags = ctx.info_cb.get_contact_flags(contact_key.to_vec());
         }
 
         IncomingFrame::FileRequest(req) => {
-            if *peer_flags <= 0 {
-                tracing::debug!("Ignoring file request from non-contact {}", hex::encode(peer_key));
+            if *contact_flags <= 0 {
+                tracing::debug!("Ignoring file request from non-contact {}", hex::encode(contact_key));
                 return Ok(());
             }
             // Serve the requested file asynchronously to avoid blocking the message loop.
             let files_dir = ctx.info_cb.get_files_dir();
             let write_tx = write_tx.clone();
             let data_write_tx = data_write_tx.clone();
-            let peer_key_copy = *peer_key;
+            let contact_key_copy = *contact_key;
             let event_cb = Arc::clone(&ctx.event_cb);
             tokio::spawn(async move {
-                serve_file_request(files_dir, req.guid, req.name, req.hash, write_tx, data_write_tx, peer_key_copy, event_cb).await;
+                serve_file_request(files_dir, req.guid, req.name, req.hash, write_tx, data_write_tx, contact_key_copy, event_cb).await;
             });
         }
 
         IncomingFrame::CallOffer(_offer) => {
-            if *peer_flags <= 0 {
-                tracing::debug!("Dropping call offer from non-contact {}", hex::encode(peer_key));
+            if *contact_flags <= 0 {
+                tracing::debug!("Dropping call offer from non-contact {}", hex::encode(contact_key));
                 return Ok(());
             }
             if matches!(*call_status, CallStatus::Idle) {
                 *call_status = CallStatus::Receiving;
                 *last_pong = Instant::now();
-                ctx.event_cb.on_incoming_call(peer_key.to_vec());
+                ctx.event_cb.on_incoming_call(contact_key.to_vec());
             }
         }
 
@@ -654,25 +679,25 @@ async fn handle_incoming(
             if matches!(*call_status, CallStatus::Calling) {
                 if ok {
                     *call_status = CallStatus::InCall;
-                    ctx.event_cb.on_call_status_changed(CallStatus::InCall, Some(peer_key.to_vec()));
+                    ctx.event_cb.on_call_status_changed(CallStatus::InCall, Some(contact_key.to_vec()));
                 } else {
                     *call_status = CallStatus::Idle;
-                    ctx.event_cb.on_call_status_changed(CallStatus::Hangup, Some(peer_key.to_vec()));
+                    ctx.event_cb.on_call_status_changed(CallStatus::Hangup, Some(contact_key.to_vec()));
                 }
             }
         }
 
         IncomingFrame::CallHangup => {
             *call_status = CallStatus::Idle;
-            ctx.event_cb.on_call_status_changed(CallStatus::Hangup, Some(peer_key.to_vec()));
+            ctx.event_cb.on_call_status_changed(CallStatus::Hangup, Some(contact_key.to_vec()));
         }
 
         IncomingFrame::CallPacket(data) => {
-            ctx.event_cb.on_call_packet(peer_key.to_vec(), data);
+            ctx.event_cb.on_call_packet(contact_key.to_vec(), data);
         }
 
         IncomingFrame::Unknown(msg_type, size) => {
-            tracing::debug!("Unknown message type {} ({} bytes) from {}", msg_type, size, hex::encode(peer_key));
+            tracing::debug!("Unknown message type {} ({} bytes) from {}", msg_type, size, hex::encode(contact_key));
         }
     }
     Ok(())
@@ -686,7 +711,7 @@ async fn handle_outgoing(
     data_write_tx: &mpsc::UnboundedSender<(i64, Vec<u8>)>,
     call_status: &mut CallStatus,
     ctx: &ConnContext,
-    peer_key: &[u8; 32],
+    contact_key: &[u8; 32],
     last_pong: &mut Instant,
 ) -> Result<(), MimirError> {
     match cmd {
@@ -747,7 +772,7 @@ async fn handle_outgoing(
                 // Reset so CALL_IDLE_TIMEOUT counts from when the call is initiated,
                 // not from whenever the last pong happened to arrive.
                 *last_pong = Instant::now();
-                ctx.event_cb.on_call_status_changed(CallStatus::Calling, Some(peer_key.to_vec()));
+                ctx.event_cb.on_call_status_changed(CallStatus::Calling, Some(contact_key.to_vec()));
             }
         }
 
@@ -760,10 +785,10 @@ async fn handle_outgoing(
                     *call_status = CallStatus::InCall;
                     // Reset so CALL_IDLE_TIMEOUT counts from call acceptance.
                     *last_pong = Instant::now();
-                    ctx.event_cb.on_call_status_changed(CallStatus::InCall, Some(peer_key.to_vec()));
+                    ctx.event_cb.on_call_status_changed(CallStatus::InCall, Some(contact_key.to_vec()));
                 } else {
                     *call_status = CallStatus::Idle;
-                    ctx.event_cb.on_call_status_changed(CallStatus::Hangup, Some(peer_key.to_vec()));
+                    ctx.event_cb.on_call_status_changed(CallStatus::Hangup, Some(contact_key.to_vec()));
                 }
             }
         }
@@ -773,7 +798,7 @@ async fn handle_outgoing(
             write_tx.send(bytes)
                 .map_err(|_| MimirError::Io("write channel closed".to_string()))?;
             *call_status = CallStatus::Idle;
-            ctx.event_cb.on_call_status_changed(CallStatus::Hangup, Some(peer_key.to_vec()));
+            ctx.event_cb.on_call_status_changed(CallStatus::Hangup, Some(contact_key.to_vec()));
         }
 
         OutgoingCmd::CallPacket(data) => {
@@ -922,7 +947,7 @@ async fn writer_task(conn: Arc<AsyncConn>, mut rx: mpsc::UnboundedReceiver<Vec<u
 async fn data_sender_task(
     conn: Arc<AsyncConn>,
     mut rx: mpsc::UnboundedReceiver<(i64, Vec<u8>)>,
-    peer_key: [u8; 32],
+    contact_key: [u8; 32],
     event_cb: Arc<dyn PeerEventListener>,
 ) {
     const HEADER_LEN: usize = 44; // 8+8+8+8+4+8
@@ -943,7 +968,7 @@ async fn data_sender_task(
             }
             sent = end;
             event_cb.on_file_send_progress(
-                peer_key.to_vec(),
+                contact_key.to_vec(),
                 guid,
                 sent as i64,
                 total_data as i64,
@@ -1047,7 +1072,7 @@ fn encode_call_packet(data: &[u8]) -> Result<Vec<u8>, MimirError> {
 // ── File serving ──────────────────────────────────────────────────────────────
 
 /// Reads a file from disk, verifies its hash, and sends it back as a
-/// MSG_TYPE_FILE_RESPONSE to the requesting peer.  Runs in a spawned task
+/// MSG_TYPE_FILE_RESPONSE to the requesting contact.  Runs in a spawned task
 /// so the message loop is never blocked by file I/O.
 async fn serve_file_request(
     files_dir: String,
@@ -1056,7 +1081,7 @@ async fn serve_file_request(
     hash: String,
     write_tx: mpsc::UnboundedSender<Vec<u8>>,
     data_write_tx: mpsc::UnboundedSender<(i64, Vec<u8>)>,
-    peer_key: [u8; 32],
+    contact_key: [u8; 32],
     _event_cb: Arc<dyn PeerEventListener>,
 ) {
     let path = std::path::PathBuf::from(&files_dir).join(&name);
@@ -1126,7 +1151,7 @@ async fn serve_file_request(
         }
     }
 
-    tracing::info!("Served file {} ({} bytes) to {}", name, file_bytes.len(), hex::encode(&peer_key[..4]));
+    tracing::info!("Served file {} ({} bytes) to {}", name, file_bytes.len(), hex::encode(&contact_key[..4]));
 }
 
 // ── Misc helpers ──────────────────────────────────────────────────────────────

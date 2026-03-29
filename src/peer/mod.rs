@@ -56,18 +56,18 @@ fn init_tracing() {
     });
 }
 
-// ── Peers map type alias ──────────────────────────────────────────────────────
+// ── Contacts map type alias ──────────────────────────────────────────────────
 
-type PeersMap = Mutex<HashMap<[u8; 32], mpsc::UnboundedSender<OutgoingCmd>>>;
+type ContactsMap = Mutex<HashMap<[u8; 32], mpsc::UnboundedSender<OutgoingCmd>>>;
 
 // ── EventWrapper ──────────────────────────────────────────────────────────────
 //
-// Wraps the user-supplied PeerEventListener so that on_peer_disconnected also
-// removes the peer's command sender from the shared peers map.
+// Wraps the user-supplied PeerEventListener so that on_contact_disconnected also
+// removes the contact's command sender from the shared contacts map.
 
 struct EventWrapper {
     inner: Arc<dyn PeerEventListener>,
-    peers: Arc<PeersMap>,
+    contacts: Arc<ContactsMap>,
 }
 
 impl PeerEventListener for EventWrapper {
@@ -75,18 +75,18 @@ impl PeerEventListener for EventWrapper {
         self.inner.on_connectivity_changed(is_online);
     }
 
-    fn on_peer_connected(&self, pubkey: Vec<u8>, address: String) {
-        self.inner.on_peer_connected(pubkey, address);
+    fn on_contact_connected(&self, pubkey: Vec<u8>, address: String) {
+        self.inner.on_contact_connected(pubkey, address);
     }
 
-    fn on_peer_disconnected(&self, pubkey: Vec<u8>, address: String, dead_peer: bool) {
+    fn on_contact_disconnected(&self, pubkey: Vec<u8>, address: String, dead_contact: bool) {
         if pubkey.len() == 32 {
             let key: [u8; 32] = pubkey.as_slice().try_into().unwrap();
-            if let Ok(mut map) = self.peers.lock() {
+            if let Ok(mut map) = self.contacts.lock() {
                 map.remove(&key);
             }
         }
-        self.inner.on_peer_disconnected(pubkey, address, dead_peer);
+        self.inner.on_contact_disconnected(pubkey, address, dead_contact);
     }
 
     fn on_message_received(&self,pubkey: Vec<u8>, guid: i64, reply_to: i64, send_time: i64, edit_time: i64, msg_type: i32, data: Vec<u8>) {
@@ -144,14 +144,14 @@ struct PeerState {
     node: Arc<AsyncNode>,
     peer_port: u16,
     client_id: i32,
-    peers: Arc<PeersMap>,
+    contacts: Arc<ContactsMap>,
     event_cb: Arc<dyn PeerEventListener>,
     info_cb: Arc<dyn InfoProvider>,
     resolver: Arc<Resolver>,
     /// Maps ephemeral Yggdrasil routing key → permanent identity key.
     /// Used by the data-stream accept path to identify incoming data streams.
     eph_to_perm: Arc<Mutex<HashMap<[u8; 32], [u8; 32]>>>,
-    /// Maps permanent peer key → control-stream write channel.
+    /// Maps permanent contact key → control-stream write channel.
     /// Shared with data_recv_task so it can ACK large files over the control stream.
     ctrl_write_txs: Arc<Mutex<HashMap<[u8; 32], mpsc::UnboundedSender<Vec<u8>>>>>,
     /// Maps file name → declared size for pending file requests.
@@ -175,8 +175,8 @@ impl PeerState {
         })
     }
 
-    fn register_peer(&self, key: [u8; 32], tx: mpsc::UnboundedSender<OutgoingCmd>) {
-        if let Ok(mut map) = self.peers.lock() {
+    fn register_contact(&self, key: [u8; 32], tx: mpsc::UnboundedSender<OutgoingCmd>) {
+        if let Ok(mut map) = self.contacts.lock() {
             // Tell the old connection it is being replaced so its message_loop
             // exits cleanly without firing a HANGUP callback.  The Android side
             // will retry the call (if any) on the new connection via onPeerConnected.
@@ -189,18 +189,18 @@ impl PeerState {
 
     fn send_cmd(&self, pubkey: &[u8; 32], cmd: OutgoingCmd) -> Result<(), MimirError> {
         let map = self
-            .peers
+            .contacts
             .lock()
-            .map_err(|_| MimirError::Connection("peers lock poisoned".to_string()))?;
+            .map_err(|_| MimirError::Connection("contacts lock poisoned".to_string()))?;
         match map.get(pubkey) {
             Some(tx) if !tx.is_closed() => {
                 tx.send(cmd).map_err(|_| {
-                    MimirError::Connection(format!("peer {} channel closed", hex::encode(pubkey)))
+                    MimirError::Connection(format!("contact {} channel closed", hex::encode(pubkey)))
                 })?;
                 Ok(())
             }
             Some(_) => Err(MimirError::Connection(format!(
-                "peer {} is disconnected",
+                "contact {} is disconnected",
                 hex::encode(pubkey)
             ))),
             None => Err(MimirError::Connection(format!(
@@ -295,13 +295,13 @@ impl PeerNode {
         let (stop_tx, _) = broadcast::channel::<()>(1);
 
         // Build shared state, wrapping the event listener so disconnection
-        // events also remove the peer from the command-sender map.
-        let peers: Arc<PeersMap> = Arc::new(Mutex::new(HashMap::new()));
+        // events also remove the contact from the command-sender map.
+        let contacts: Arc<ContactsMap> = Arc::new(Mutex::new(HashMap::new()));
         let event_listener: Arc<dyn PeerEventListener> = Arc::from(event_listener);
         let info_provider: Arc<dyn InfoProvider> = Arc::from(info_provider);
         let event_wrapper: Arc<dyn PeerEventListener> = Arc::new(EventWrapper {
             inner: event_listener,
-            peers: Arc::clone(&peers),
+            contacts: Arc::clone(&contacts),
         });
         let sk = Arc::new(sk);
 
@@ -322,7 +322,7 @@ impl PeerNode {
             node: Arc::clone(&node),
             peer_port,
             client_id: 1,
-            peers,
+            contacts,
             event_cb: event_wrapper,
             info_cb: info_provider,
             resolver,
@@ -359,12 +359,12 @@ impl PeerNode {
                                             STREAM_ROLE_CONTROL => {
                                                 let ctx = s.make_ctx();
                                                 if let Some((key, tx)) = run_inbound(conn, ctx).await {
-                                                    s.register_peer(key, tx);
+                                                    s.register_contact(key, tx);
                                                 }
                                             }
                                             STREAM_ROLE_DATA => {
                                                 // Identify the sender via the eph→perm map.
-                                                let peer_eph: [u8; 32] = match conn.public_key().try_into() {
+                                                let contact_eph: [u8; 32] = match conn.public_key().try_into() {
                                                     Ok(k) => k,
                                                     Err(_) => {
                                                         tracing::warn!("Accept data: unexpected eph key length");
@@ -373,7 +373,7 @@ impl PeerNode {
                                                 };
                                                 let perm_key = s.eph_to_perm
                                                     .lock().unwrap()
-                                                    .get(&peer_eph)
+                                                    .get(&contact_eph)
                                                     .copied();
                                                 match perm_key {
                                                     Some(pk) => {
@@ -385,7 +385,7 @@ impl PeerNode {
                                                     }
                                                     None => {
                                                         tracing::warn!("Accept data: unknown eph key {}, dropping",
-                                                                   hex::encode(peer_eph));
+                                                                   hex::encode(contact_eph));
                                                     }
                                                 }
                                             }
@@ -539,9 +539,9 @@ impl PeerNode {
         })
     }
 
-    /// Queue a message for delivery to the peer identified by `pubkey`.
+    /// Queue a message for delivery to the contact identified by `pubkey`.
     ///
-    /// The connection must already be established (`on_peer_connected` fired).
+    /// The connection must already be established (`on_contact_connected` fired).
     pub fn send_message(&self, pubkey: Vec<u8>, guid: i64, reply_to: i64, send_time: i64, edit_time: i64, msg_type: i32, data: Vec<u8>) -> Result<(), MimirError> {
         let key = vec_to_key(&pubkey)?;
         self.state.send_cmd(
@@ -559,18 +559,18 @@ impl PeerNode {
 
     /// Open an outbound connection to `pubkey`.
     ///
-    /// Returns immediately; `on_peer_connected` fires when mutual auth
-    /// completes.  No-op if the peer is already connected.
-    pub fn connect_to_peer(&self, pubkey: Vec<u8>) -> Result<(), MimirError> {
+    /// Returns immediately; `on_contact_connected` fires when mutual auth
+    /// completes.  No-op if already connected.
+    pub fn connect_to_contact(&self, pubkey: Vec<u8>) -> Result<(), MimirError> {
         let key = vec_to_key(&pubkey)?;
 
-        // Skip if there is already a live connection to this peer.
+        // Skip if there is already a live connection to this contact.
         {
             let map = self
                 .state
-                .peers
+                .contacts
                 .lock()
-                .map_err(|_| MimirError::Connection("peers lock poisoned".to_string()))?;
+                .map_err(|_| MimirError::Connection("contacts lock poisoned".to_string()))?;
             if let Some(tx) = map.get(&key) {
                 if !tx.is_closed() {
                     return Ok(());
@@ -599,13 +599,13 @@ impl PeerNode {
                         let ctx = state.make_ctx();
                         let conn = Arc::new(conn);
                         if let Some(tx) = run_outbound(conn, key, ctx).await {
-                            state.register_peer(key, tx);
+                            state.register_contact(key, tx);
                         }
                         return; // connected successfully
                     }
                     Err(e) => {
                         tracing::warn!(
-                            "connect_to_peer {}: eph {} failed: {}",
+                            "connect_to_contact {}: eph {} failed: {}",
                             hex::encode(&key[..4]),
                             hex::encode(&eph_key[..4]),
                             e
@@ -618,7 +618,7 @@ impl PeerNode {
             // a new ephemeral key.  Invalidate the stale cache, query trackers
             // for fresh addresses, and retry once.
             if used_cache {
-                tracing::info!("connect_to_peer {}: cached addresses failed, querying trackers", hex::encode(&key[..4]));
+                tracing::info!("connect_to_contact {}: cached addresses failed, querying trackers", hex::encode(&key[..4]));
                 state.resolver.invalidate(&key);
                 let fresh_keys = state.resolver.query_trackers(&key).await;
                 // Only try keys we haven't already tried.
@@ -635,18 +635,18 @@ impl PeerNode {
                             let ctx = state.make_ctx();
                             let conn = Arc::new(conn);
                             if let Some(tx) = run_outbound(conn, key, ctx).await {
-                                state.register_peer(key, tx);
+                                state.register_contact(key, tx);
                             }
                             return;
                         }
                         Err(e) => {
-                            tracing::warn!("connect_to_peer {}: fresh eph {} failed: {}", hex::encode(&key[..4]), hex::encode(&eph_key[..4]), e);
+                            tracing::warn!("connect_to_contact {}: fresh eph {} failed: {}", hex::encode(&key[..4]), hex::encode(&eph_key[..4]), e);
                         }
                     }
                 }
             }
 
-            tracing::error!("connect_to_peer {}: all addresses exhausted", hex::encode(&key[..4]));
+            tracing::error!("connect_to_contact {}: all addresses exhausted", hex::encode(&key[..4]));
         });
         Ok(())
     }
@@ -663,11 +663,11 @@ impl PeerNode {
         self.state.send_cmd(&key, OutgoingCmd::ContactResponse { accepted })
     }
 
-    /// Request a file from a connected peer.
+    /// Request a file from a connected contact.
     ///
     /// `name` is the random filename from the message metadata.
     /// `hash` is the SHA-256 hex hash for verification.
-    /// The peer will stream the file back as a MSG_TYPE_FILE_RESPONSE
+    /// The contact will stream the file back as a MSG_TYPE_FILE_RESPONSE
     /// delivered through `on_message_received`.
     pub fn request_file(&self, pubkey: Vec<u8>, guid: i64, name: String, hash: String, size: i64) -> Result<(), MimirError> {
         let key = vec_to_key(&pubkey)?;
@@ -679,7 +679,7 @@ impl PeerNode {
     }
 
     /// Close the connection to `pubkey` (if any).
-    pub fn disconnect_peer(&self, pubkey: Vec<u8>) {
+    pub fn disconnect_contact(&self, pubkey: Vec<u8>) {
         if let Ok(key) = vec_to_key(&pubkey) {
             let _ = self.state.send_cmd(&key, OutgoingCmd::Disconnect);
         }
@@ -809,10 +809,10 @@ impl PeerNode {
         // Signal the accept loop to exit.
         let _ = self.stop_tx.send(());
 
-        // Tell every peer connection to shut down.
+        // Tell every contact connection to shut down.
         let keys: Vec<[u8; 32]> = self
             .state
-            .peers
+            .contacts
             .lock()
             .map(|m| m.keys().cloned().collect())
             .unwrap_or_default();

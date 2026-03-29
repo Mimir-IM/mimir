@@ -1,4 +1,4 @@
-//! Tracker-based peer resolver (V2 TLV protocol).
+//! Tracker-based contact resolver (V2 TLV protocol).
 //!
 //! Implements the lightweight UDP-over-Yggdrasil tracker protocol used to map
 //! a user's permanent Ed25519 pubkey to their current ephemeral Yggdrasil node
@@ -72,8 +72,8 @@ struct TrackerEntry {
 
 // ── Cache entry ───────────────────────────────────────────────────────────────
 
-/// One cached ephemeral-key entry for a remote peer.
-pub struct CachedPeer {
+/// One cached ephemeral-key entry for a remote contact.
+pub struct CachedContact {
     pub addr: [u8; 32],
     pub priority: u8,
     pub client_id: u32,
@@ -89,7 +89,7 @@ pub struct Resolver {
     /// Tracker list (immutable after construction).
     trackers:   Vec<TrackerEntry>,
     /// permanent_pubkey → list of unexpired ephemeral addresses
-    cache:      Mutex<HashMap<[u8; 32], Vec<CachedPeer>>>,
+    cache:      Mutex<HashMap<[u8; 32], Vec<CachedContact>>>,
     /// Serializes send+receive operations so concurrent resolver requests don't
     /// steal each other's datagram responses.
     recv_lock:  tokio::sync::Mutex<()>,
@@ -132,7 +132,7 @@ impl Resolver {
         match cache.get(permanent_pubkey) {
             None => vec![],
             Some(entries) => {
-                let mut valid: Vec<&CachedPeer> =
+                let mut valid: Vec<&CachedContact> =
                     entries.iter().filter(|p| p.expires_at > now).collect();
                 valid.sort_by(|a, b| b.priority.cmp(&a.priority));
                 valid.iter().map(|p| p.addr).collect()
@@ -164,14 +164,14 @@ impl Resolver {
 
         let tracker = &self.trackers[idx];
         match self.get_addrs_from(tracker, permanent_pubkey).await {
-            Ok(peers) => {
+            Ok(contacts) => {
                 let keys: Vec<[u8; 32]> = {
-                    let mut sorted = peers.iter().collect::<Vec<_>>();
+                    let mut sorted = contacts.iter().collect::<Vec<_>>();
                     sorted.sort_by(|a, b| b.priority.cmp(&a.priority));
                     sorted.iter().map(|p| p.addr).collect()
                 };
-                if !peers.is_empty() {
-                    self.cache.lock().unwrap().insert(*permanent_pubkey, peers);
+                if !contacts.is_empty() {
+                    self.cache.lock().unwrap().insert(*permanent_pubkey, contacts);
                 }
                 keys
             }
@@ -280,7 +280,7 @@ impl Resolver {
         None
     }
 
-    async fn get_addrs_from(&self, tracker: &TrackerEntry, permanent_pubkey: &[u8; 32]) -> Result<Vec<CachedPeer>, String> {
+    async fn get_addrs_from(&self, tracker: &TrackerEntry, permanent_pubkey: &[u8; 32]) -> Result<Vec<CachedContact>, String> {
         let nonce = random_nonce();
 
         // GET_ADDRS V2 request: [VERSION:1][nonce:4][CMD_GET_ADDRS:1][TLV: TAG_USER_PUB]
@@ -359,7 +359,7 @@ impl Resolver {
 ///
 /// Each peer record is signature-verified against `permanent_pubkey`.
 /// Invalid records are silently skipped.
-fn parse_get_addrs_response(payload: &[u8], permanent_pubkey: &[u8; 32]) -> Result<Vec<CachedPeer>, String> {
+fn parse_get_addrs_response(payload: &[u8], permanent_pubkey: &[u8; 32]) -> Result<Vec<CachedContact>, String> {
     if payload.is_empty() {
         return Ok(vec![]);
     }
@@ -395,7 +395,7 @@ fn parse_get_addrs_response(payload: &[u8], permanent_pubkey: &[u8; 32]) -> Resu
     }
 
     let now = Instant::now();
-    let mut peers = Vec::with_capacity(count);
+    let mut contacts = Vec::with_capacity(count);
 
     for record_data in records.iter().take(count) {
         let inner = match parse_tlvs(record_data) {
@@ -434,11 +434,11 @@ fn parse_get_addrs_response(payload: &[u8], permanent_pubkey: &[u8; 32]) -> Resu
 
         // Verify: sign(permanent_sk, node_pub) must match.
         if verify(permanent_pubkey, &node_pub, sig).is_err() {
-            tracing::warn!("resolver: bad signature for peer eph={}", hex::encode(&node_pub[..4]));
+            tracing::warn!("resolver: bad signature for contact eph={}", hex::encode(&node_pub[..4]));
             continue;
         }
 
-        peers.push(CachedPeer {
+        contacts.push(CachedContact {
             addr: node_pub,
             priority,
             client_id,
@@ -446,7 +446,7 @@ fn parse_get_addrs_response(payload: &[u8], permanent_pubkey: &[u8; 32]) -> Resu
         });
     }
 
-    Ok(peers)
+    Ok(contacts)
 }
 
 /// Parse `"<hex32>:<port>"` into a TrackerEntry.
@@ -481,15 +481,15 @@ mod tests {
         SigningKey::generate(&mut OsRng)
     }
 
-    /// Build a valid V2 GET_ADDRS response TLV payload for the given peers.
+    /// Build a valid V2 GET_ADDRS response TLV payload for the given contacts.
     fn build_get_addrs_payload(
         permanent_sk: &SigningKey,
-        peers: &[([u8; 32], u8, u32, u64)],  // (eph_key, priority, client_id, expires_ms)
+        contacts: &[([u8; 32], u8, u32, u64)],  // (eph_key, priority, client_id, expires_ms)
     ) -> Vec<u8> {
         let mut payload = Vec::new();
-        write_tlv_u8(&mut payload, TAG_COUNT, peers.len() as u8);
+        write_tlv_u8(&mut payload, TAG_COUNT, contacts.len() as u8);
 
-        for (eph_key, priority, client_id, expires_ms) in peers {
+        for (eph_key, priority, client_id, expires_ms) in contacts {
             let sig = sign(permanent_sk, eph_key.as_slice());
             let mut record = Vec::new();
             write_tlv(&mut record, TAG_NODE_PUB, eph_key);
@@ -502,7 +502,7 @@ mod tests {
         payload
     }
 
-    /// Spin up a minimal, unconnected Resolver (no peers, no trackers).
+    /// Spin up a minimal, unconnected Resolver (no Ygg peers, no trackers).
     async fn make_resolver() -> Resolver {
         let sk   = random_sk();
         let seed = sk.to_bytes();
@@ -557,8 +557,8 @@ mod tests {
     #[test]
     fn parse_get_addrs_empty_payload() {
         let permanent_pk = [0u8; 32];
-        let peers = parse_get_addrs_response(&[], &permanent_pk).unwrap();
-        assert!(peers.is_empty());
+        let result = parse_get_addrs_response(&[], &permanent_pk).unwrap();
+        assert!(result.is_empty());
     }
 
     #[test]
@@ -566,8 +566,8 @@ mod tests {
         let mut payload = Vec::new();
         write_tlv_u8(&mut payload, TAG_COUNT, 0);
         let permanent_pk = [0u8; 32];
-        let peers = parse_get_addrs_response(&payload, &permanent_pk).unwrap();
-        assert!(peers.is_empty());
+        let result = parse_get_addrs_response(&payload, &permanent_pk).unwrap();
+        assert!(result.is_empty());
     }
 
     #[test]
@@ -577,27 +577,27 @@ mod tests {
         let eph_key       = [7u8; 32];
         let payload = build_get_addrs_payload(&sk, &[(eph_key, 5, 42, 300_000)]);
 
-        let peers = parse_get_addrs_response(&payload, &permanent_pk).unwrap();
-        assert_eq!(peers.len(), 1);
-        assert_eq!(peers[0].addr, eph_key);
-        assert_eq!(peers[0].priority, 5);
-        assert_eq!(peers[0].client_id, 42);
+        let result = parse_get_addrs_response(&payload, &permanent_pk).unwrap();
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].addr, eph_key);
+        assert_eq!(result[0].priority, 5);
+        assert_eq!(result[0].client_id, 42);
         // expires_ms was 300_000 ms = 300 s; expires_at should be in the future
-        assert!(peers[0].expires_at > Instant::now());
+        assert!(result[0].expires_at > Instant::now());
     }
 
     #[test]
     fn parse_get_addrs_multiple_records() {
         let sk           = random_sk();
         let permanent_pk = sk.verifying_key().to_bytes();
-        let peers_in = [
+        let contacts_in = [
             ([1u8; 32], 10u8, 1u32, 600_000u64),
             ([2u8; 32], 5,    2,    300_000),
         ];
-        let payload = build_get_addrs_payload(&sk, &peers_in);
+        let payload = build_get_addrs_payload(&sk, &contacts_in);
 
-        let peers = parse_get_addrs_response(&payload, &permanent_pk).unwrap();
-        assert_eq!(peers.len(), 2);
+        let result = parse_get_addrs_response(&payload, &permanent_pk).unwrap();
+        assert_eq!(result.len(), 2);
     }
 
     #[test]
@@ -610,13 +610,13 @@ mod tests {
         // Signed by the wrong key — should fail verification and be skipped.
         let payload = build_get_addrs_payload(&attacker_sk, &[(eph_key, 1, 1, 60_000)]);
 
-        let peers = parse_get_addrs_response(&payload, &permanent_pk).unwrap();
-        assert!(peers.is_empty(), "bad-sig record must be dropped");
+        let result = parse_get_addrs_response(&payload, &permanent_pk).unwrap();
+        assert!(result.is_empty(), "bad-sig record must be dropped");
     }
 
     #[test]
     fn parse_get_addrs_count_mismatch_is_error() {
-        // Declares 2 peers via TAG_COUNT but only provides 1 TAG_RECORD.
+        // Declares 2 entries via TAG_COUNT but only provides 1 TAG_RECORD.
         let sk = random_sk();
         let eph_key = [7u8; 32];
         let sig = sign(&sk, &eph_key);
@@ -650,7 +650,7 @@ mod tests {
         let permanent_key = [1u8; 32];
         let ephemeral_key = [2u8; 32];
 
-        resolver.cache.lock().unwrap().insert(permanent_key, vec![CachedPeer {
+        resolver.cache.lock().unwrap().insert(permanent_key, vec![CachedContact {
             addr: ephemeral_key,
             priority:   1,
             client_id:  1,
@@ -669,13 +669,13 @@ mod tests {
         let dead_key      = [11u8; 32];
 
         resolver.cache.lock().unwrap().insert(permanent_key, vec![
-            CachedPeer {
+            CachedContact {
                 addr: live_key,
                 priority:   1,
                 client_id:  1,
                 expires_at: Instant::now() + Duration::from_secs(300),
             },
-            CachedPeer {
+            CachedContact {
                 addr: dead_key,
                 priority:   2,
                 client_id:  2,
@@ -695,9 +695,9 @@ mod tests {
         let future        = Instant::now() + Duration::from_secs(300);
 
         resolver.cache.lock().unwrap().insert(permanent_key, vec![
-            CachedPeer { addr: [1u8; 32], priority: 3, client_id: 1, expires_at: future },
-            CachedPeer { addr: [2u8; 32], priority: 7, client_id: 2, expires_at: future },
-            CachedPeer { addr: [3u8; 32], priority: 1, client_id: 3, expires_at: future },
+            CachedContact { addr: [1u8; 32], priority: 3, client_id: 1, expires_at: future },
+            CachedContact { addr: [2u8; 32], priority: 7, client_id: 2, expires_at: future },
+            CachedContact { addr: [3u8; 32], priority: 1, client_id: 3, expires_at: future },
         ]);
 
         let result = resolver.get_cached(&permanent_key);
