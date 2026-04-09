@@ -230,6 +230,9 @@ callback interface FilesEventListener {
 /// Note: encryption of message blobs is handled by the caller (Kotlin/Swift).
 /// Rust passes encrypted bytes through unchanged.
 callback interface MediatorEventListener {
+    /// About to dial and authenticate with a mediator.
+    void on_connecting(bytes mediator_pubkey);
+
     /// Authenticated connection established to this mediator.
     void on_connected(bytes mediator_pubkey);
 

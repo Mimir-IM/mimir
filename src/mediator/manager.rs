@@ -17,7 +17,7 @@ use super::client::MediatorClient;
 // ── Reconnection parameters ───────────────────────────────────────────────────
 
 const BASE_DELAY: Duration = Duration::from_secs(2);
-const MAX_DELAY: Duration = Duration::from_secs(120);
+const MAX_DELAY: Duration = Duration::from_secs(30);
 const MAX_ATTEMPTS: u32 = 300;
 
 pub struct MediatorManager {
@@ -113,6 +113,8 @@ impl MediatorManager {
             manager: Arc::clone(self),
             pubkey: *mediator_pubkey,
         });
+
+        self.listener.on_connecting(mediator_pubkey.to_vec());
 
         let client = MediatorClient::connect(
             &self.node,
@@ -302,6 +304,10 @@ struct ReconnectListener {
 }
 
 impl MediatorEventListener for ReconnectListener {
+    fn on_connecting(&self, mediator_pubkey: Vec<u8>) {
+        self.inner.on_connecting(mediator_pubkey);
+    }
+
     fn on_connected(&self, mediator_pubkey: Vec<u8>) {
         self.inner.on_connected(mediator_pubkey);
     }

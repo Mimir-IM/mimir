@@ -83,6 +83,9 @@ pub trait FilesEventListener: Send + Sync {
 /// Note: encryption/decryption of message blobs is done by the caller (Kotlin/Swift).
 /// Rust only handles the wire protocol; it passes encrypted bytes through unchanged.
 pub trait MediatorEventListener: Send + Sync {
+    /// About to dial and authenticate with a mediator.
+    fn on_connecting(&self, mediator_pubkey: Vec<u8>);
+
     /// Authenticated connection to this mediator established.
     fn on_connected(&self, mediator_pubkey: Vec<u8>);
 

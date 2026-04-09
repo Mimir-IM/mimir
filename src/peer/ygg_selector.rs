@@ -6,7 +6,7 @@
 //!
 //! # Grace period
 //!
-//! When `count_active_peers()` drops to zero the selector waits 3 seconds
+//! When `count_active_peers()` drops to zero the selector waits 10 seconds
 //! before declaring a failure.  This handles the race where Android reports
 //! "network offline" slightly *after* the peer drops: if that callback
 //! arrives during the grace window the peer is not penalised and Yggdrasil's
@@ -27,12 +27,17 @@ use crate::YggPeerInfo;
 
 /// How long to wait after `count_active_peers` drops to 0 before treating
 /// the current peer as dead and switching to the next-best.
-const GRACE: Duration = Duration::from_secs(3);
+const GRACE: Duration = Duration::from_secs(10);
 
 /// Penalty added to a peer's score for each recorded failure.
 /// Expressed in the same units as Yggdrasil's `cost` field (ms-equivalent),
 /// so each failure counts as 200 ms of extra latency for ranking purposes.
 const FAILURE_PENALTY: u32 = 200;
+
+/// How often the selector re-checks `count_active_peers` even without a
+/// notification.  Prevents the selector from parking forever if `add_peer`
+/// succeeds but the connection never establishes.
+const WATCHDOG: Duration = Duration::from_secs(60);
 
 // ── PeerRecord ────────────────────────────────────────────────────────────────
 
@@ -47,6 +52,21 @@ struct PeerRecord {
 
 fn score(r: &PeerRecord) -> u32 {
     r.failures.saturating_mul(FAILURE_PENALTY).saturating_add(r.cost)
+}
+
+/// Extract the hostname from a peer URI like `tcp://de1.mimir.im:7743?key=...`.
+/// Returns the host portion (e.g. `"de1.mimir.im"` or `"51.15.204.214"`).
+fn extract_host(uri: &str) -> String {
+    let after_scheme = uri.find("://").map(|i| &uri[i + 3..]).unwrap_or(uri);
+    // Strip query string (anything after '?')
+    let without_query = after_scheme.split('?').next().unwrap_or(after_scheme);
+    // Strip port
+    // Handle IPv6 addresses like [::1]:7743
+    if let Some(bracket_end) = without_query.find(']') {
+        without_query[..=bracket_end].to_string()
+    } else {
+        without_query.split(':').next().unwrap_or(without_query).to_string()
+    }
 }
 
 // ── YggSelector ───────────────────────────────────────────────────────────────
@@ -148,6 +168,21 @@ impl YggSelector {
         peers.iter().min_by_key(|r| score(r)).map(|r| r.uri.clone())
     }
 
+    /// Pick the best peer whose hostname differs from `failed_uri`.
+    /// Falls back to the overall best if no different-host peer exists.
+    fn pick_best_avoiding(&self, failed_uri: &str) -> Option<String> {
+        let failed_host = extract_host(failed_uri);
+        let peers = self.peers.lock().unwrap();
+        let best_different = peers
+            .iter()
+            .filter(|r| extract_host(&r.uri) != failed_host)
+            .min_by_key(|r| score(r))
+            .map(|r| r.uri.clone());
+        best_different.or_else(|| {
+            peers.iter().min_by_key(|r| score(r)).map(|r| r.uri.clone())
+        })
+    }
+
     fn record_failure(&self, uri: &str) {
         let mut peers = self.peers.lock().unwrap();
         if let Some(r) = peers.iter_mut().find(|r| r.uri == uri) {
@@ -195,7 +230,8 @@ pub(super) async fn run_selector(selector: Arc<YggSelector>, node:     Arc<Async
         tokio::select! {
             biased;
             _ = stop_rx.recv() => break,
-            _ = selector.notify.notified() => {}
+            _ = selector.notify.notified() => {},
+            _ = tokio::time::sleep(WATCHDOG) => {},
         }
 
         // ── Forced switch: active peer was removed from the list ─────────────
@@ -276,7 +312,11 @@ pub(super) async fn run_selector(selector: Arc<YggSelector>, node:     Arc<Async
             let _ = node.remove_peer(uri).await;
         }
 
-        match selector.pick_best() {
+        let next = match prev {
+            Some(ref failed_uri) => selector.pick_best_avoiding(failed_uri),
+            None => selector.pick_best(),
+        };
+        match next {
             Some(best) => {
                 tracing::info!("[ygg_selector] connecting to {:?}", best);
                 let _ = node.add_peer(&best).await;
