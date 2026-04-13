@@ -13,6 +13,17 @@ pub enum CallStatus {
     Hangup,
 }
 
+// ── Network interface info (for Android multicast) ──────────────────────────
+
+/// Network interface info provided by the Android app via ConnectivityManager.
+/// Used to enable multicast peer discovery on platforms where `getifaddrs()` is restricted.
+#[derive(Debug, Clone)]
+pub struct AndroidNetworkInterface {
+    pub name: String,
+    pub index: u32,
+    pub addrs: Vec<String>,
+}
+
 /// Contact profile info exchanged with peers on every connection.
 #[derive(Debug, Clone)]
 pub struct ContactInfo {

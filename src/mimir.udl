@@ -92,6 +92,14 @@ dictionary MemberInfoData {
     i64    timestamp;
 };
 
+/// Network interface info from Android ConnectivityManager.
+/// Used for multicast peer discovery on platforms where getifaddrs() is restricted.
+dictionary AndroidNetworkInterface {
+    string           name;    // e.g. "wlan0"
+    u32              index;   // interface index
+    sequence<string> addrs;   // link-local IPv6 addresses as strings
+};
+
 /// Active Yggdrasil router peer and its quality metrics.
 /// Returned by PeerNode.wait_for_peer_info.
 dictionary YggPeerInfo {
@@ -325,6 +333,7 @@ interface PeerNode {
         sequence<string>     ygg_peers,
         u16                  peer_port,
         sequence<string>     trackers,
+        boolean              multicast,
         PeerEventListener    event_listener,
         InfoProvider         info_provider
     );
@@ -344,6 +353,11 @@ interface PeerNode {
     /// Inform the selector whether the device has general internet connectivity.
     /// false → suppress peer switching, let Yggdrasil reconnect on its own.
     void set_network_online(boolean online);
+
+    /// Provide network interface info from Android ConnectivityManager.
+    /// Enables multicast peer discovery on Android where getifaddrs() is restricted.
+    /// Call with an empty list to clear external interfaces.
+    void update_network_interfaces(sequence<AndroidNetworkInterface> interfaces);
 
     /// Block until the active Yggdrasil peer info changes, then return it.
     /// Returns the current state if no change occurs within timeout_ms milliseconds.

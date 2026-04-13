@@ -15,4 +15,4 @@ pub use error::MimirError;
 pub use files::FilesNode;
 pub use mediator::MediatorNode;
 pub use peer::PeerNode;
-pub use types::{CallStatus, ContactInfo, FileInfo, GroupMember, GroupMemberInfo, GroupMessage, MemberInfoData, YggPeerInfo};
+pub use types::{AndroidNetworkInterface, CallStatus, ContactInfo, FileInfo, GroupMember, GroupMemberInfo, GroupMessage, MemberInfoData, YggPeerInfo};

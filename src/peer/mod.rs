@@ -242,6 +242,7 @@ impl PeerNode {
         ygg_peers: Vec<String>,
         peer_port: u16,
         trackers: Vec<String>,
+        multicast: bool,
         event_listener: Box<dyn PeerEventListener>,
         info_provider: Box<dyn InfoProvider>
     ) -> Result<Self, MimirError> {
@@ -283,9 +284,12 @@ impl PeerNode {
         };
 
         // Start the Yggdrasil node with the ephemeral key.
-        let node = rt
-            .block_on(AsyncNode::new_with_key(&ephemeral_seed, initial_peers))
-            .map_err(|e| MimirError::Connection(e.to_string()))?;
+        let node = if multicast {
+            rt.block_on(AsyncNode::new_with_multicast(&ephemeral_seed, initial_peers))
+        } else {
+            rt.block_on(AsyncNode::new_with_key(&ephemeral_seed, initial_peers))
+        }
+        .map_err(|e| MimirError::Connection(e.to_string()))?;
         let node = Arc::new(node);
 
         // The node's public key is our current Yggdrasil routing address.
@@ -501,6 +505,25 @@ impl PeerNode {
     /// switching and lets Yggdrasil's own reconnect loop handle recovery.
     pub fn set_network_online(&self, online: bool) {
         self.selector.set_network_online(online);
+    }
+
+    /// Provide network interface info from the Android ConnectivityManager.
+    ///
+    /// On Android API 30+, `getifaddrs()` is restricted, so the app must supply
+    /// interface data for multicast peer discovery to work.
+    /// Call with an empty list to clear external interfaces.
+    pub fn update_network_interfaces(&self, interfaces: Vec<crate::AndroidNetworkInterface>) {
+        let ifaces: Vec<ygg_stream::NetworkInterface> = interfaces
+            .into_iter()
+            .filter_map(|a| {
+                let addrs: Vec<std::net::Ipv6Addr> = a.addrs.iter()
+                    .filter_map(|s| s.parse().ok())
+                    .collect();
+                if addrs.is_empty() { return None; }
+                Some(ygg_stream::NetworkInterface { name: a.name, index: a.index, addrs })
+            })
+            .collect();
+        self.state.node.update_network_interfaces(ifaces);
     }
 
     /// Block until the active Yggdrasil peer info changes, then return it.
