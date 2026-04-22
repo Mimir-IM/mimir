@@ -1,0 +1,184 @@
+//! Internal PeerEventListener — stores messages, forwards calls, tracks delivery.
+
+use std::sync::Arc;
+use tracing::{info, error};
+use crate::callbacks::PeerEventListener;
+use crate::types::CallStatus;
+use super::inner::AppInner;
+
+pub(crate) struct InternalPeerHandler {
+    pub inner: Arc<AppInner>,
+}
+
+impl PeerEventListener for InternalPeerHandler {
+    fn on_connectivity_changed(&self, is_online: bool) {
+        info!("Connectivity changed: online={is_online}");
+        if is_online {
+            // Reconnect to mediators and announce to trackers.
+            if let Some(mediator) = self.inner.mediator() {
+                mediator.check_connections();
+            }
+            if let Some(peer) = self.inner.peer() {
+                peer.announce_to_trackers();
+            }
+            // Subscribe to all known chats.
+            let inner = self.inner.clone();
+            std::thread::spawn(move || {
+                connect_and_subscribe_all(&inner);
+            });
+        }
+        self.inner.listener().on_connectivity_changed(is_online);
+    }
+
+    fn on_contact_connected(&self, pubkey: Vec<u8>, address: String) {
+        info!("Contact connected: {}", hex::encode(&pubkey[..4]));
+        // Save peer address.
+        let _ = self.inner.storage.save_peer_address(
+            pubkey.clone(), address, 5050, 0, 0, 3600,
+        );
+        // Resend pending messages in background.
+        let inner = self.inner.clone();
+        let pk = pubkey.clone();
+        std::thread::spawn(move || {
+            send_pending_p2p(&inner, &pk);
+        });
+        self.inner.listener().on_contact_connected(pubkey);
+    }
+
+    fn on_contact_disconnected(&self, pubkey: Vec<u8>, _address: String, dead_contact: bool) {
+        self.inner.listener().on_contact_disconnected(pubkey, dead_contact);
+    }
+
+    fn on_message_received(
+        &self, pubkey: Vec<u8>, guid: i64, reply_to: i64,
+        send_time: i64, edit_time: i64, msg_type: i32, data: Vec<u8>,
+    ) {
+        match self.inner.storage.add_message(
+            pubkey, guid, reply_to, true, true, send_time, edit_time, msg_type, data,
+        ) {
+            Ok(message_id) => {
+                let contact_id = self.inner.storage.get_message(message_id)
+                    .map(|m| m.contact_id).unwrap_or(0);
+                self.inner.listener().on_message_received(contact_id, message_id, msg_type, reply_to);
+            }
+            Err(e) => error!("Failed to store P2P message: {e}"),
+        }
+    }
+
+    fn on_message_delivered(&self, pubkey: Vec<u8>, guid: i64) {
+        let _ = self.inner.storage.set_message_delivered(pubkey.clone(), guid, true);
+        self.inner.listener().on_message_delivered(pubkey, guid);
+    }
+
+    fn on_incoming_call(&self, pubkey: Vec<u8>) {
+        self.inner.listener().on_incoming_call(pubkey);
+    }
+
+    fn on_call_status_changed(&self, status: CallStatus, pubkey: Option<Vec<u8>>) {
+        self.inner.listener().on_call_status_changed(status, pubkey);
+    }
+
+    fn on_call_packet(&self, pubkey: Vec<u8>, data: Vec<u8>) {
+        self.inner.listener().on_call_packet(pubkey, data);
+    }
+
+    fn on_file_receive_progress(&self, _pubkey: Vec<u8>, guid: i64, bytes_received: i64, total_bytes: i64) {
+        self.inner.listener().on_file_progress(guid, bytes_received, total_bytes, false);
+    }
+
+    fn on_file_send_progress(&self, _pubkey: Vec<u8>, guid: i64, bytes_sent: i64, total_bytes: i64) {
+        self.inner.listener().on_file_progress(guid, bytes_sent, total_bytes, true);
+    }
+
+    fn on_file_received(
+        &self, pubkey: Vec<u8>, guid: i64, reply_to: i64,
+        send_time: i64, edit_time: i64, msg_type: i32,
+        meta_json: String, file_path: String,
+    ) {
+        // Move file to final location.
+        let files_dir = std::path::Path::new(&self.inner.data_dir).join("files");
+        let _ = std::fs::create_dir_all(&files_dir);
+
+        if let Ok(json) = serde_json::from_str::<serde_json::Value>(&meta_json) {
+            if let Some(name) = json["name"].as_str() {
+                let dest = files_dir.join(name);
+                if std::fs::rename(&file_path, &dest).is_err() {
+                    // rename fails across filesystems — try copy+delete
+                    if std::fs::copy(&file_path, &dest).is_ok() {
+                        let _ = std::fs::remove_file(&file_path);
+                    }
+                }
+            }
+        }
+
+        // Store the message with metadata.
+        let _ = self.inner.storage.add_message(
+            pubkey.clone(), guid, reply_to, true, true,
+            send_time, edit_time, msg_type, meta_json.as_bytes().to_vec(),
+        );
+        self.inner.listener().on_file_received(pubkey, guid, meta_json, file_path);
+    }
+
+    fn on_contact_request(&self, pubkey: Vec<u8>, message: String, nickname: String, info: String, avatar: Option<Vec<u8>>) {
+        // Auto-accept if already a contact.
+        let contact_id = self.inner.storage.get_contact_id(pubkey.clone());
+        if contact_id > 0 {
+            if let Some(peer) = self.inner.peer() {
+                let _ = peer.send_contact_response(pubkey, true);
+            }
+            return;
+        }
+        match self.inner.storage.add_contact_request(pubkey, message, nickname, info, avatar) {
+            Ok(request_id) => self.inner.listener().on_contact_request_received(request_id),
+            Err(e) => error!("Failed to store contact request: {e}"),
+        }
+    }
+
+    fn on_contact_response(&self, pubkey: Vec<u8>, accepted: bool) {
+        if accepted {
+            let contact_id = self.inner.storage.get_contact_id(pubkey.clone());
+            if contact_id == 0 {
+                let _ = self.inner.storage.add_contact(pubkey.clone(), String::new());
+            }
+        }
+        self.inner.listener().on_contact_response(pubkey, accepted);
+    }
+
+    fn on_tracker_announce(&self, ok: bool, ttl: i32) {
+        self.inner.listener().on_tracker_announce(ok, ttl);
+    }
+}
+
+fn send_pending_p2p(inner: &AppInner, pubkey: &[u8]) {
+    let peer = match inner.peer() {
+        Some(p) => p,
+        None => return,
+    };
+    let unsent = inner.storage.get_unsent_messages(pubkey.to_vec());
+    for guid in unsent {
+        if let Some(msg) = inner.storage.get_message_by_guid(guid) {
+            if let Err(e) = peer.send_message(
+                pubkey.to_vec(), msg.guid, msg.reply_to,
+                msg.send_time, msg.edit_time, msg.msg_type,
+                msg.data.unwrap_or_default(),
+            ) {
+                error!("Resend P2P message failed: {e}");
+                break; // Connection probably lost.
+            }
+        }
+    }
+}
+
+fn connect_and_subscribe_all(inner: &AppInner) {
+    let mediator = match inner.mediator() {
+        Some(m) => m,
+        None => return,
+    };
+    let chats = inner.storage.get_group_chats();
+    let mut seen_mediators = std::collections::HashSet::new();
+    for chat in &chats {
+        if seen_mediators.insert(chat.mediator_pubkey.clone()) {
+            let _ = mediator.connect_to_mediator(chat.mediator_pubkey.clone());
+        }
+    }
+}

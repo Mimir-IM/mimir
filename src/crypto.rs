@@ -78,6 +78,31 @@ pub fn decrypt_message(encrypted: Vec<u8>, shared_key: Vec<u8>) -> Result<Vec<u8
     chacha20_poly1305_decrypt(&key, &nonce, ct_with_tag)
 }
 
+/// Internal version accepting `&[u8]` — used by MimirApp handlers.
+pub(crate) fn encrypt_message_internal(plaintext: &[u8], shared_key: &[u8]) -> Result<Vec<u8>, MimirError> {
+    let key = key32(shared_key, "shared_key")?;
+    let mut nonce = [0u8; 12];
+    rand::rngs::OsRng.fill_bytes(&mut nonce);
+    let ct_with_tag = chacha20_poly1305_encrypt(&key, &nonce, plaintext);
+    let mut out = Vec::with_capacity(12 + ct_with_tag.len());
+    out.extend_from_slice(&nonce);
+    out.extend_from_slice(&ct_with_tag);
+    Ok(out)
+}
+
+/// Internal version accepting `&[u8]` — used by MimirApp handlers.
+pub(crate) fn decrypt_message_internal(encrypted: &[u8], shared_key: &[u8]) -> Result<Vec<u8>, MimirError> {
+    if encrypted.len() < 12 + 16 {
+        return Err(MimirError::Crypto(format!(
+            "encrypted message too short: {} bytes", encrypted.len()
+        )));
+    }
+    let key = key32(shared_key, "shared_key")?;
+    let nonce: [u8; 12] = encrypted[..12].try_into().unwrap();
+    let ct_with_tag = &encrypted[12..];
+    chacha20_poly1305_decrypt(&key, &nonce, ct_with_tag)
+}
+
 /// Encrypt `shared_key` for `recipient_ed25519_pubkey` using ECIES.
 ///
 /// Algorithm:

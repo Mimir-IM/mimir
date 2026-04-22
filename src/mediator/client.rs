@@ -350,6 +350,17 @@ impl MediatorClient {
         Ok(())
     }
 
+    /// Tell the mediator we've durably persisted this invite locally, so it can
+    /// flip `sent=1` and stop re-pushing it on every reauth. Idempotent — the
+    /// server ignores acks from non-recipients and acks for unknown ids.
+    pub async fn ack_invite(&self, invite_id: i64) -> Result<(), MimirError> {
+        let mut p = Vec::new();
+        write_tlv_i64(&mut p, TAG_INVITE_ID, invite_id);
+        let resp = self.request(CMD_ACK_INVITE, &p).await?;
+        if resp.status != STATUS_OK { return Err(resp.into_error("ackInvite")); }
+        Ok(())
+    }
+
     pub async fn update_member_info(&self, chat_id: i64, encrypted_blob: &[u8], timestamp: i64) -> Result<(), MimirError> {
         let mut p = Vec::new();
         write_tlv_i64(&mut p, TAG_CHAT_ID,     chat_id);

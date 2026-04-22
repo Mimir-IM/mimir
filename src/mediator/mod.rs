@@ -241,6 +241,14 @@ impl MediatorNode {
         })
     }
 
+    pub fn ack_invite(&self, mediator_pubkey: Vec<u8>, invite_id: i64) -> Result<(), MimirError> {
+        let key = to_key32(&mediator_pubkey)?;
+        self.rt.block_on(async move {
+            let client = self.manager.get_or_create(&key).await?;
+            client.ack_invite(invite_id).await
+        })
+    }
+
     // ── Member info ───────────────────────────────────────────────────────────
 
     /// Push our encrypted profile blob to the mediator for `chat_id`.

@@ -1,0 +1,175 @@
+//! Group invite and contact request CRUD.
+
+use crate::MimirError;
+use super::{MimirStorage, StoredInvite, StoredContactRequest};
+
+impl MimirStorage {
+    // ── Group invites ────────────────────────────────────────────────────────
+
+    pub fn save_group_invite(
+        &self, chat_id: i64, invite_id: i64, from_pubkey: Vec<u8>,
+        timestamp: i64, name: String, description: String,
+        avatar_bytes: Option<Vec<u8>>, encrypted_data: Vec<u8>,
+        mediator_pubkey: Vec<u8>,
+    ) -> Result<i64, MimirError> {
+        let avatar_path = match avatar_bytes {
+            Some(data) if !data.is_empty() => {
+                self.save_avatar("invite_avatars", &format!("{chat_id}.avatar"), &data)?
+            }
+            _ => String::new(),
+        };
+        let conn = self.db();
+        conn.execute(
+            "INSERT INTO group_invites (id, chat_id, from_pubkey, timestamp, chat_name, chat_description, chat_avatar, encrypted_data, mediator_pubkey)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            rusqlite::params![invite_id, chat_id, from_pubkey, timestamp, name, description, avatar_path, encrypted_data, mediator_pubkey],
+        ).map_err(|e| MimirError::Io(format!("save_group_invite: {e}")))?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn get_pending_invites(&self) -> Vec<StoredInvite> {
+        let conn = self.db();
+        let mut stmt = match conn.prepare(
+            "SELECT id, chat_id, from_pubkey, timestamp, chat_name, chat_description, chat_avatar, encrypted_data, status, mediator_pubkey
+             FROM group_invites WHERE status = 0 ORDER BY timestamp DESC"
+        ) {
+            Ok(s) => s,
+            Err(_) => return vec![],
+        };
+        stmt.query_map([], |row| Ok(StoredInvite {
+            id: row.get(0)?,
+            chat_id: row.get(1)?,
+            from_pubkey: row.get(2)?,
+            timestamp: row.get(3)?,
+            chat_name: row.get(4)?,
+            chat_description: row.get(5)?,
+            chat_avatar: row.get(6)?,
+            encrypted_data: row.get(7)?,
+            status: row.get(8)?,
+            mediator_pubkey: row.get(9)?,
+        })).map(|rows| rows.filter_map(|r| r.ok()).collect()).unwrap_or_default()
+    }
+
+    pub fn update_invite_status(&self, invite_id: i64, status: i32) -> Result<(), MimirError> {
+        let conn = self.db();
+        conn.execute(
+            "UPDATE group_invites SET status = ?1 WHERE id = ?2",
+            rusqlite::params![status, invite_id],
+        ).map_err(|e| MimirError::Io(format!("update_invite_status: {e}")))?;
+        Ok(())
+    }
+
+    pub fn delete_invite(&self, invite_id: i64) -> Result<(), MimirError> {
+        let conn = self.db();
+        // Get avatar path to clean up file.
+        if let Ok(path) = conn.query_row(
+            "SELECT chat_avatar FROM group_invites WHERE id = ?1", [invite_id],
+            |row| row.get::<_, String>(0),
+        ) {
+            if !path.is_empty() {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+        conn.execute("DELETE FROM group_invites WHERE id = ?1", [invite_id])
+            .map_err(|e| MimirError::Io(format!("delete_invite: {e}")))?;
+        Ok(())
+    }
+
+    // ── Contact requests ─────────────────────────────────────────────────────
+
+    pub fn add_contact_request(
+        &self, pubkey: Vec<u8>, message: String, nickname: String,
+        info: String, avatar_bytes: Option<Vec<u8>>,
+    ) -> Result<i64, MimirError> {
+        let avatar_path = match avatar_bytes {
+            Some(data) if !data.is_empty() => {
+                let filename = format!("{}.avatar", hex::encode(&pubkey));
+                self.save_avatar("request_avatars", &filename, &data)?
+            }
+            _ => String::new(),
+        };
+        let now = now_ms();
+        let conn = self.db();
+        conn.execute(
+            "INSERT INTO contact_requests (pubkey, message, nickname, info, avatar, time)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            rusqlite::params![pubkey, message, nickname, info, avatar_path, now],
+        ).map_err(|e| MimirError::Io(format!("add_contact_request: {e}")))?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn get_contact_requests(&self) -> Vec<StoredContactRequest> {
+        let conn = self.db();
+        let mut stmt = match conn.prepare(
+            "SELECT id, pubkey, message, nickname, info, avatar, time
+             FROM contact_requests ORDER BY time DESC"
+        ) {
+            Ok(s) => s,
+            Err(_) => return vec![],
+        };
+        stmt.query_map([], |row| Ok(StoredContactRequest {
+            id: row.get(0)?,
+            pubkey: row.get(1)?,
+            message: row.get(2)?,
+            nickname: row.get(3)?,
+            info: row.get(4)?,
+            avatar: row.get(5)?,
+            time: row.get(6)?,
+        })).map(|rows| rows.filter_map(|r| r.ok()).collect()).unwrap_or_default()
+    }
+
+    pub fn accept_contact_request(&self, request_id: i64) -> Result<i64, MimirError> {
+        let conn = self.db();
+        let (pubkey, nickname, avatar_path): (Vec<u8>, String, String) = conn.query_row(
+            "SELECT pubkey, nickname, avatar FROM contact_requests WHERE id = ?1",
+            [request_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).map_err(|e| MimirError::Io(format!("request not found: {e}")))?;
+
+        // Create contact.
+        let name = if nickname.is_empty() { hex::encode(&pubkey[..4]) } else { nickname };
+        drop(conn); // Release lock before calling add_contact.
+        let contact_id = self.add_contact(pubkey.clone(), name)?;
+
+        // Move avatar from request_avatars to avatars.
+        if !avatar_path.is_empty() {
+            let filename = format!("{}.avatar", hex::encode(&pubkey));
+            let dest_dir = self.ensure_subdir("avatars")?;
+            let dest = dest_dir.join(&filename);
+            let _ = std::fs::rename(&avatar_path, &dest);
+            let conn = self.db();
+            conn.execute(
+                "UPDATE contacts SET avatar = ?1 WHERE id = ?2",
+                rusqlite::params![dest.to_string_lossy().to_string(), contact_id],
+            ).ok();
+        }
+
+        // Delete the request.
+        let conn = self.db();
+        conn.execute("DELETE FROM contact_requests WHERE id = ?1", [request_id]).ok();
+        Ok(contact_id)
+    }
+
+    pub fn delete_contact_request(&self, request_id: i64) -> Result<(), MimirError> {
+        let conn = self.db();
+        // Clean up avatar file.
+        if let Ok(path) = conn.query_row(
+            "SELECT avatar FROM contact_requests WHERE id = ?1", [request_id],
+            |row| row.get::<_, String>(0),
+        ) {
+            if !path.is_empty() {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+        conn.execute("DELETE FROM contact_requests WHERE id = ?1", [request_id])
+            .map_err(|e| MimirError::Io(format!("delete_contact_request: {e}")))?;
+        Ok(())
+    }
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}

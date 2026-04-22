@@ -23,6 +23,34 @@ namespace mimir {
     /// `seed` is the 32-byte Ed25519 signing-key seed of the recipient.
     [Throws=MimirError]
     bytes decrypt_shared_key(bytes encrypted, bytes seed);
+
+    // ── Message parsing & serialization ──────────────────────────────────────
+
+    /// Parse a raw system message body (as delivered by on_system_message).
+    /// data[0] is the event code; returns Unknown for unrecognized codes.
+    [Throws=MimirError]
+    SystemMessage parse_system_message(bytes data);
+
+    // ── Configuration ────────────────────────────────────────────────────────
+
+    /// Load config from <data_dir>/config.json, or return defaults.
+    AppConfig load_config(string data_dir);
+
+    /// Save config to <data_dir>/config.json.
+    [Throws=MimirError]
+    void save_config(string data_dir, AppConfig config);
+
+    /// Get default config with built-in peer list.
+    AppConfig default_config();
+
+    // ── Key management ───────────────────────────────────────────────────────
+
+    /// Generate a new random Ed25519 key pair.
+    KeyPair generate_keypair();
+
+    /// Derive a key pair from a 32-byte seed (deterministic).
+    [Throws=MimirError]
+    KeyPair keypair_from_seed(bytes seed);
 };
 
 // ── Errors ────────────────────────────────────────────────────────────────────
@@ -108,499 +136,440 @@ dictionary YggPeerInfo {
     u32     failures;  // accumulated failure count for this peer
 };
 
-// ── Callback interfaces (implemented by Kotlin/Swift) ─────────────────────────
-
-/// Provides local user info and stores contact info received from contacts.
-/// All methods are called from Rust connection tasks — must not block long.
-callback interface InfoProvider {
-    /// Return our current contact info if it was updated after `since_time`,
-    /// or null if nothing changed (so we skip sending an update).
-    ContactInfo? get_my_info(i64 since_time);
-
-    /// Return the last known update timestamp for a contact's info.
-    /// Used to send an efficient info request ("only send if newer than X").
-    i64 get_contact_update_time(bytes pubkey);
-
-    /// Called when a contact sent us their updated contact info.
-    void update_contact_info(bytes pubkey, ContactInfo info);
-
-    /// Return the directory path where file attachments are stored.
-    /// Used when a received message includes a file payload to be saved.
-    string get_files_dir();
-
-    /// Return permission flags for a contact.
-    /// 0 = unknown/stranger (only contact requests allowed),
-    /// 1 = contact (full messaging allowed).
-    i32 get_contact_flags(bytes pubkey);
+/// Parsed mediator system message. The random anti-replay padding is dropped.
+[Enum]
+interface SystemMessage {
+    UserAdded(bytes target, bytes actor);
+    UserLeft(bytes user);
+    UserBanned(bytes target, bytes actor);
+    ChatDeleted(bytes actor);
+    ChatInfoChanged(bytes actor, string? name, string? description, bytes? avatar);
+    PermsChanged(bytes target, u8 new_permissions, bytes actor);
+    MessageDeleted(i64 guid, bytes deleter);
+    Unknown(u8 event_code, bytes data);
 };
 
-/// Receives P2P networking events. All callbacks are invoked from Rust
-/// connection tasks and must return quickly.
-callback interface PeerEventListener {
-    /// Yggdrasil overlay network came online (first peer) or went offline (last peer).
+// ── Configuration ────────────────────────────────────────────────────────────
+
+dictionary AttachmentSpec {
+    string file_path;
+    string original_name;
+    string mime_type;
+    i32    msg_type;
+};
+
+dictionary AppConfig {
+    sequence<string> ygg_peers;
+    sequence<string> trackers;
+    u16  peer_port;
+    u16  mediator_port;
+    u16  files_port;
+    i64  auto_download_contacts;
+    i64  auto_download_others;
+    i64  auto_download_groups;
+    boolean multicast_enabled;
+    string attachments_dir;
+};
+
+// ── Key management ───────────────────────────────────────────────────────────
+
+dictionary KeyPair {
+    bytes private_key;
+    bytes public_key;
+};
+
+// ── Storage types ────────────────────────────────────────────────────────────
+
+dictionary StoredAccount {
+    string name;
+    string info;
+    string avatar;
+    bytes  pubkey;
+    i32    client_id;
+    i64    updated_at;
+};
+
+dictionary StoredContact {
+    i64     id;
+    bytes   pubkey;
+    string  name;
+    string  info;
+    string  avatar;
+    i64     updated_at;
+    boolean renamed;
+    i64     last_seen;
+    boolean muted;
+};
+
+dictionary PeerAddress {
+    string address;
+    i32    client_id;
+    i32    priority;
+    i64    expiration;
+};
+
+dictionary StoredMessage {
+    i64     id;
+    i64     contact_id;
+    i64     guid;
+    i64     reply_to;
+    boolean incoming;
+    boolean delivered;
+    boolean read;
+    i64     send_time;
+    i64     edit_time;
+    i32     msg_type;
+    bytes?  data;
+};
+
+dictionary StoredGroupChat {
+    i64     chat_id;
+    string  name;
+    string  description;
+    string  avatar;
+    bytes   mediator_pubkey;
+    bytes   owner_pubkey;
+    bytes   shared_key;
+    i64     created_at;
+    i64     updated_at;
+    i64     last_message_time;
+    i64     last_msg_id;
+    i32     unread_count;
+    boolean muted;
+    boolean read_only;
+};
+
+dictionary StoredGroupMessage {
+    i64     id;
+    i64     chat_id;
+    i64     msg_id;
+    i64     guid;
+    i64     sender_id;
+    boolean incoming;
+    i64     send_time;
+    i32     msg_type;
+    boolean system;
+    bytes?  data;
+    boolean delivered;
+    boolean read;
+    i64     reply_to;
+};
+
+dictionary StoredMember {
+    i64     id;
+    i64     chat_id;
+    string  pubkey;
+    string  nickname;
+    string  info;
+    string  avatar;
+    i32     permissions;
+    i64     joined_at;
+    i64     updated_at;
+    boolean banned;
+    boolean online;
+    boolean gone;
+    i64     last_seen;
+};
+
+dictionary StoredInvite {
+    i64    id;
+    i64    chat_id;
+    bytes  from_pubkey;
+    i64    timestamp;
+    string chat_name;
+    string chat_description;
+    string chat_avatar;
+    bytes  encrypted_data;
+    i32    status;
+    bytes  mediator_pubkey;
+};
+
+dictionary StoredContactRequest {
+    i64    id;
+    bytes  pubkey;
+    string message;
+    string nickname;
+    string info;
+    string avatar;
+    i64    time;
+};
+
+dictionary StoredDraft {
+    i32     chat_type;
+    i64     chat_id;
+    string? text;
+    string? media_uri;
+    i32     media_type;
+    i64     timestamp;
+};
+
+dictionary MemberUpdate {
+    bytes   pubkey;
+    u32     permissions;
+    boolean online;
+    i64     last_seen;
+};
+
+dictionary Reaction {
+    string        emoji;
+    u32           count;
+    sequence<i64> senders;
+    boolean       user_reacted;
+};
+
+dictionary ReactionTarget {
+    i64 reaction_guid;
+    i64 target_guid;
+};
+
+dictionary FixStats {
+    u32 scanned;
+    u32 fixed;
+};
+
+dictionary FileItem {
+    string  storage_name;
+    string  original_name;
+    i64     size;
+    string  mime_type;
+    i64     send_time;
+    boolean is_image;
+    i64     contact_id;
+    i64     chat_id;
+};
+
+// ── App-level callback (simplified, storage already done) ────────────────────
+
+callback interface AppEventListener {
     void on_connectivity_changed(boolean is_online);
+    void on_message_received(i64 contact_id, i64 message_id, i32 msg_type, i64 reply_to);
+    void on_message_delivered(bytes contact_pubkey, i64 guid);
+    void on_contact_connected(bytes pubkey);
+    void on_contact_disconnected(bytes pubkey, boolean dead);
+    void on_group_message_received(i64 chat_id, i64 message_id, i32 msg_type, i64 reply_to);
+    void on_group_message_deleted(i64 chat_id, i64 guid);
+    void on_group_message_delivered(i64 chat_id, i64 guid);
 
-    /// Mutual authentication succeeded; contact is ready to exchange messages.
-    void on_contact_connected(bytes pubkey, string address);
-
-    /// Connection to contact closed.
-    /// `dead_contact` = true if we detected the contact was unreachable (no pong).
-    void on_contact_disconnected(bytes pubkey, string address, boolean dead_contact);
-
-    /// A text/file message arrived from `pubkey`.
-    ///
-    /// For text (msg_type == 0 or 2): `data` is the message content.
-    /// For image/file (msg_type == 1 or 3): `data` is the JSON metadata only
-    /// (no file bytes).  Use `request_file` to download the actual file.
-    /// For file response (msg_type == 4001): `data` is the wire payload —
-    /// [metaJsonSize(4 BE)][metaJson][fileBytes] — save the file to disk.
-    void on_message_received(
-        bytes  pubkey,
-        i64    guid,
-        i64    reply_to,
-        i64    send_time,
-        i64    edit_time,
-        i32    msg_type,
-        bytes  data
-    );
-
-    /// The contact acknowledged receipt of our message with the given guid.
-    void on_message_delivered(bytes pubkey, i64 guid);
-
-    /// Contact is calling us.
+    /// Outgoing message has been persisted locally — fires after the DB insert
+    /// but before file-server upload / peer / mediator dispatch. Lets the UI
+    /// render the row immediately in a "sending…" state. For P2P, target_id
+    /// is contact_id; for group, it's chat_id.
+    void on_outgoing_message_stored(boolean is_group, i64 target_id, i64 message_id);
+    void on_group_chat_status(i64 chat_id, string status);
+    void on_group_invite_received(i64 invite_id, i64 chat_id, bytes from_pubkey);
+    void on_group_members_changed(i64 chat_id);
+    void on_group_member_online(i64 chat_id, bytes pubkey, boolean online);
     void on_incoming_call(bytes pubkey);
-
-    /// Call state changed (Calling, InCall, Hangup, …).
-    /// `pubkey` is null only for Idle status.
     void on_call_status_changed(CallStatus status, bytes? pubkey);
-
-    /// Raw audio packet from contact during an active call.
-    /// Passed through directly to the audio subsystem (stays in Kotlin/Swift
-    /// until audio moves to Rust in a later phase).
     void on_call_packet(bytes pubkey, bytes data);
-
-    /// A large file/image is being received over the data stream.
-    /// Fired after each chunk; `bytes_received` increases until it equals `total_bytes`.
-    void on_file_receive_progress(bytes pubkey, i64 guid, i64 bytes_received, i64 total_bytes);
-
-    /// A large file/image is being sent over the data stream.
-    /// Fired after each chunk; `bytes_sent` increases until it equals `total_bytes`.
-    void on_file_send_progress(bytes pubkey, i64 guid, i64 bytes_sent, i64 total_bytes);
-
-    /// A file has been fully received and streamed to disk.
-    /// `meta_json` is the JSON metadata from the stream header.
-    /// `file_path` is the absolute path to the temp file on disk.
-    /// The receiver should move/rename the file to its final location.
-    void on_file_received(
-        bytes   pubkey,
-        i64     guid,
-        i64     reply_to,
-        i64     send_time,
-        i64     edit_time,
-        i32     msg_type,
-        string  meta_json,
-        string  file_path
-    );
-
-    /// A contact (friend) request arrived from a remote user.
-    /// Includes the sender's profile info so it can be displayed in the UI.
-    void on_contact_request(
-        bytes    pubkey,
-        string   message,
-        string   nickname,
-        string   info,
-        bytes?   avatar
-    );
-
-    /// A contact response arrived (accepted or rejected our request).
+    void on_file_progress(i64 guid, i64 bytes_done, i64 total_bytes, boolean is_upload);
+    void on_file_received(bytes pubkey, i64 guid, string meta_json, string file_path);
+    void on_file_downloaded(i64 chat_id, i64 guid, string file_path);
+    void on_contact_request_received(i64 request_id);
     void on_contact_response(bytes pubkey, boolean accepted);
-
-    /// Tracker announce completed.
-    /// `ok` = true if at least one tracker accepted the announce.
-    /// `ttl` = TTL in seconds returned by the tracker (0 on failure).
     void on_tracker_announce(boolean ok, i32 ttl);
 };
 
-/// Receives file server upload/download events.
-/// All callbacks are invoked from Rust async tasks — must return quickly.
-callback interface FilesEventListener {
-    void on_upload_progress(bytes file_hash, i64 message_guid, u64 bytes_sent, u64 total_bytes);
-    void on_upload_complete(bytes file_hash, i64 message_guid);
-    void on_upload_error(bytes file_hash, i64 message_guid, string error);
-    void on_download_progress(bytes file_hash, i64 message_guid, u64 bytes_received, u64 total_bytes);
-    void on_download_complete(bytes file_hash, i64 message_guid, string file_path);
-    void on_download_error(bytes file_hash, i64 message_guid, string error);
-};
+// ── High-level app object ────────────────────────────────────────────────────
 
-/// Receives mediator (group-chat server) events.
-/// All callbacks are invoked from Rust async tasks — must return quickly.
+/// All-in-one Mimir application. Owns PeerNode, MediatorNode, FilesNode, and Storage.
+/// Callers interact through this simplified API and receive events via AppEventListener.
 ///
-/// Note: encryption of message blobs is handled by the caller (Kotlin/Swift).
-/// Rust passes encrypted bytes through unchanged.
-callback interface MediatorEventListener {
-    /// About to dial and authenticate with a mediator.
-    void on_connecting(bytes mediator_pubkey);
-
-    /// Authenticated connection established to this mediator.
-    void on_connected(bytes mediator_pubkey);
-
-    /// Subscription to `chat_id` confirmed.
-    /// `last_message_id` is the highest message ID on the mediator for this chat.
-    /// If it exceeds your local last ID, call `get_messages_since` to catch up.
-    /// For a first-time join use `since_id = 0` to fetch the full history.
-    void on_subscribed(bytes mediator_pubkey, i64 chat_id, i64 last_message_id);
-
-    /// An encrypted group chat message arrived from the mediator push.
-    void on_push_message(
-        i64    chat_id,
-        i64    message_id,
-        i64    guid,
-        i64    timestamp,
-        bytes  author,
-        bytes  data
-    );
-
-    /// A mediator-generated system message arrived (always unencrypted).
-    /// body[0] is the event code; see SYS_* constants in the protocol.
-    void on_system_message(
-        i64    chat_id,
-        i64    message_id,
-        i64    guid,
-        i64    timestamp,
-        bytes  body
-    );
-
-    /// A group chat invitation arrived.
-    /// `encrypted_data` is the AES-wrapped shared key for the recipient.
-    /// `mediator_pubkey` identifies which mediator delivered this invite.
-    void on_push_invite(
-        i64     invite_id,
-        i64     chat_id,
-        bytes   from_pubkey,
-        i64     timestamp,
-        string  chat_name,
-        string  chat_desc,
-        bytes?  chat_avatar,
-        bytes   encrypted_data,
-        bytes   mediator_pubkey
-    );
-
-    /// Mediator asks us to (re-)send our encrypted member profile.
-    /// Return MemberInfoData if our info is newer than last_update, else null.
-    MemberInfoData? on_member_info_request(i64 chat_id, i64 last_update);
-
-    /// Mediator broadcast: a member's encrypted profile was updated.
-    void on_member_info_update(
-        i64     chat_id,
-        bytes   member_pubkey,
-        bytes?  encrypted_info,
-        i64     timestamp
-    );
-
-    /// Mediator broadcast: a member came online or went offline.
-    void on_member_online_status_changed(
-        i64     chat_id,
-        bytes   member_pubkey,
-        boolean is_online,
-        i64     timestamp
-    );
-
-    /// Connection to this mediator ended.
-    void on_disconnected(bytes mediator_pubkey);
-};
-
-// ── Main object ───────────────────────────────────────────────────────────────
-
-/// Top-level P2P node.  One instance per app lifetime.
+/// Two-phase lifecycle:
+///   1. `constructor(data_dir)` — opens storage + loads account. No networking.
+///   2. `start(config, listener)` — starts PeerNode/MediatorNode/FilesNode.
 ///
-/// Constructor starts:
-///   - a Yggdrasil node with `signing_key` and `ygg_peers`
-///   - an accept loop listening on `peer_port` for inbound connections
-///
-/// All methods are thread-safe.
-interface PeerNode {
-    /// Create and start the node.
-    ///
-    /// `signing_key`    – 32-byte Ed25519 seed (private key).
-    /// `ygg_peers`      – Yggdrasil bootstrap peer URIs.
-    /// `peer_port`      – Port used for P2P connections (listen + outbound).
-    /// `event_listener` – Receives connection and message events.
-    /// `info_provider`  – Supplies and stores contact profile info.
-    [Throws=MimirError]
-    constructor(
-        bytes                signing_key,
-        bytes?               ephemeral_key,
-        sequence<string>     ygg_peers,
-        u16                  peer_port,
-        sequence<string>     trackers,
-        boolean              multicast,
-        PeerEventListener    event_listener,
-        InfoProvider         info_provider
-    );
+/// Between (1) and (2), only storage-backed methods are safe to call.
+/// Networking-side methods silently no-op if called pre-`start`.
+interface MimirApp {
+    [Name=open, Throws=MimirError]
+    constructor(string data_dir);
 
-    /// Our 32-byte Ed25519 public key (= Yggdrasil identity).
+    // Lifecycle
+    [Throws=MimirError] void start(AppConfig config, AppEventListener event_listener);
+    void set_network_online(boolean online);
+    void update_network_interfaces(sequence<AndroidNetworkInterface> interfaces);
+    void stop();
+    void close_all_connections();
+
+    // Maintenance & backup
+    [Throws=MimirError] void checkpoint();
+    [Throws=MimirError] void backup_to(string dest_path);
+    [Throws=MimirError] boolean migrate_from_android(string old_db_path);
+
+    // Identity
     bytes public_key();
-
-    /// The 32-byte ephemeral seed used for the Yggdrasil node.
-    /// Persist this and pass it back via `ephemeral_key` constructor param
-    /// to keep the same routing address across restarts.
     bytes ephemeral_key();
 
-    /// Replace the list of managed Yggdrasil router peers (priority = slice order).
-    /// Metrics are preserved for URIs that remain in the new list.
-    void set_ygg_peers(sequence<string> peers);
-
-    /// Inform the selector whether the device has general internet connectivity.
-    /// false → suppress peer switching, let Yggdrasil reconnect on its own.
-    void set_network_online(boolean online);
-
-    /// Provide network interface info from Android ConnectivityManager.
-    /// Enables multicast peer discovery on Android where getifaddrs() is restricted.
-    /// Call with an empty list to clear external interfaces.
-    void update_network_interfaces(sequence<AndroidNetworkInterface> interfaces);
-
-    /// Block until the active Yggdrasil peer info changes, then return it.
-    /// Returns the current state if no change occurs within timeout_ms milliseconds.
-    /// Designed for a long-poll loop to keep the notification bar up to date.
-    YggPeerInfo wait_for_peer_info(u64 timeout_ms);
-
-    /// Announce our current ephemeral Yggdrasil address to all configured trackers.
-    ///
-    /// Returns immediately; I/O is done in the background.
-    /// Call once at startup and periodically to keep the tracker entry alive.
-    void announce_to_trackers();
-
-    /// Queue a message for delivery to `pubkey`.
-    /// The connection must already exist (was established via connect_to_contact
-    /// or an inbound connection triggered on_contact_connected).
-    ///
-    /// For text (msg_type 0 or 2): pass message content as `data`.
-    /// For image/file (msg_type 1 or 3): pass only the JSON metadata as `data`.
-    /// The recipient uses `request_file` to download the actual file separately.
-    [Throws=MimirError]
-    void send_message(
-        bytes  pubkey,
-        i64    guid,
-        i64    reply_to,
-        i64    send_time,
-        i64    edit_time,
-        i32    msg_type,
-        bytes  data
-    );
-
-    /// Open an outbound connection to `pubkey`.
-    /// Returns immediately; on_contact_connected fires when auth completes.
-    [Throws=MimirError]
-    void connect_to_contact(bytes pubkey);
-
-    /// Send a contact (friend) request to `pubkey` with an introductory message.
-    /// The sender's profile info is automatically attached.
-    [Throws=MimirError]
-    void send_contact_request(bytes pubkey, string message);
-
-    /// Send a contact response (accept/reject) to `pubkey`.
-    [Throws=MimirError]
-    void send_contact_response(bytes pubkey, boolean accepted);
-
-    /// Request a file from a connected contact.
-    ///
-    /// `name` is the random filename from the message metadata.
-    /// `hash` is the SHA-256 hex hash for verification.
-    /// The contact will stream the file back as a FILE_RESPONSE delivered
-    /// through `on_message_received` with msg_type = 4001.
-    [Throws=MimirError]
-    void request_file(bytes pubkey, i64 guid, string name, string hash, i64 size);
-
-    /// Close the connection to `pubkey` (if any).
+    // P2P messaging
+    [Throws=MimirError] void send_message(bytes pubkey, i64 guid, i64 reply_to, i64 send_time, i32 msg_type, bytes data);
+    [Throws=MimirError] void connect_to_contact(bytes pubkey);
     void disconnect_contact(bytes pubkey);
+    [Throws=MimirError] void send_contact_request(bytes pubkey, string message);
+    [Throws=MimirError] void send_contact_response(bytes pubkey, boolean accepted);
+    [Throws=MimirError] void request_file(bytes pubkey, i64 guid, string name, string hash, i64 size);
+    [Throws=MimirError] void download_group_file(i64 chat_id, i64 guid, string dest_path);
 
-    /// Initiate an outgoing call to `pubkey`.
-    [Throws=MimirError]
-    void start_call(bytes pubkey);
+    // High-level send helpers that absorb attachment preparation (file copy,
+    // hash, JSON metadata, group file-server upload) so clients stay thin.
+    [Throws=MimirError] i64 send_contact_message(bytes pubkey, i64 reply_to, string text, AttachmentSpec? attachment);
+    [Throws=MimirError] i64 send_group_chat_message(i64 chat_id, i64 reply_to, string text, AttachmentSpec? attachment, bytes? file_server_pubkey);
+    string get_group_chat_status(i64 chat_id);
 
-    /// Accept (true) or reject (false) an incoming call from `pubkey`.
-    [Throws=MimirError]
-    void answer_call(bytes pubkey, boolean accept);
+    // Calls
+    [Throws=MimirError] void start_call(bytes pubkey);
+    [Throws=MimirError] void answer_call(bytes pubkey, boolean accept);
+    [Throws=MimirError] void hangup_call_with(bytes pubkey);
+    [Throws=MimirError] void send_call_packet(bytes pubkey, bytes data);
 
-    /// Hang up an active or ringing call with `pubkey`.
-    [Throws=MimirError]
-    void hangup_call(bytes pubkey);
+    // Groups (network-side ops)
+    [Throws=MimirError] i64 create_group(string name, string description, bytes? avatar);
+    [Throws=MimirError] i64 send_group_message(i64 chat_id, i64 guid, i64 reply_to, i64 send_time, i32 msg_type, bytes data);
+    [Throws=MimirError] void delete_group_message(i64 chat_id, i64 guid);
+    [Throws=MimirError] void subscribe_to_chat(i64 chat_id);
+    [Throws=MimirError] void invite_to_group(i64 chat_id, bytes pubkey);
+    [Throws=MimirError] void accept_group_invite(i64 invite_id);
+    [Throws=MimirError] void leave_group(i64 chat_id);
+    [Throws=MimirError] void delete_group(i64 chat_id);
+    [Throws=MimirError] void ban_member(i64 chat_id, bytes pubkey);
+    [Throws=MimirError] void change_member_role(i64 chat_id, bytes pubkey, u8 permissions);
+    [Throws=MimirError] void update_group_info(i64 chat_id, string? name, string? description, bytes? avatar);
 
-    /// Send a raw call-packet to `pubkey` during an active call.
-    [Throws=MimirError]
-    void send_call_packet(bytes pubkey, bytes data);
+    // Account (storage-backed)
+    StoredAccount? get_account(i32 id);
+    [Throws=MimirError] void update_account_name(i32 id, string name);
+    [Throws=MimirError] void update_account_info(i32 id, string info);
+    [Throws=MimirError] string update_account_avatar(i32 id, bytes avatar_bytes);
+    i64 get_account_updated_at(i32 id);
 
-    /// Yggdrasil peer-connection diagnostics, JSON-encoded.
-    string get_peers_json();
+    // Contacts (storage-backed)
+    sequence<StoredContact> get_contacts();
+    StoredContact? get_contact(i64 id);
+    StoredContact? get_contact_by_pubkey(bytes pubkey);
+    i64 get_contact_id(bytes pubkey);
+    [Throws=MimirError] i64 add_contact(bytes pubkey, string name);
+    [Throws=MimirError] void remove_contact(i64 id);
+    [Throws=MimirError] void rename_contact(i64 id, string name, boolean is_local_rename);
+    [Throws=MimirError] void update_contact_info(i64 id, string info);
+    [Throws=MimirError] string? update_contact_avatar(i64 id, bytes avatar_bytes);
+    i64 get_contact_update_time(bytes pubkey);
+    boolean is_contact_muted(i64 id);
+    [Throws=MimirError] void set_contact_muted(i64 id, boolean muted);
+    i32 get_contact_flags(bytes pubkey);
+    [Throws=MimirError] void block_contact(bytes pubkey);
+    [Throws=MimirError] void unblock_contact(bytes pubkey);
+    boolean is_contact_blocked(bytes pubkey);
+    sequence<bytes> get_blocked_contacts();
 
-    /// Yggdrasil routing-path diagnostics, JSON-encoded.
-    string get_paths_json();
+    // Peer addresses (storage-backed)
+    [Throws=MimirError] void save_peer_address(bytes pubkey, string address, i32 port, i32 client_id, i32 priority, i64 expiration);
+    sequence<PeerAddress> get_peer_addresses(bytes pubkey);
+    i32 remove_expired_addresses();
 
-    /// Yggdrasil spanning-tree diagnostics, JSON-encoded.
-    string get_tree_json();
+    // Messages — 1-to-1 (storage-backed)
+    i64 generate_guid(i64 time, bytes data);
+    [Throws=MimirError] i64 add_message(bytes contact_pubkey, i64 guid, i64 reply_to, boolean incoming, boolean delivered, i64 send_time, i64 edit_time, i32 msg_type, bytes data);
+    StoredMessage? get_message(i64 id);
+    StoredMessage? get_message_by_guid(i64 guid);
+    sequence<StoredMessage> get_messages(i64 contact_id, i64 before_id, i32 limit);
+    sequence<i64> get_unsent_messages(bytes contact_pubkey);
+    sequence<bytes> get_contacts_with_unsent();
+    [Throws=MimirError] void set_message_delivered(bytes contact_pubkey, i64 guid, boolean delivered);
+    [Throws=MimirError] void set_message_read(i64 contact_id, i64 message_id, boolean read);
+    [Throws=MimirError] void mark_all_read(i64 contact_id);
+    i32 get_unread_count(i64 contact_id);
+    i64? get_first_unread_id(i64 contact_id);
+    string? delete_message(i64 id);
+    [Throws=MimirError] void update_message_data(i64 guid, bytes data);
+    StoredMessage? get_last_message(i64 contact_id);
+    sequence<string> clear_contact_history(i64 contact_id);
+    sequence<FileItem> get_all_file_items();
+    FixStats fix_corrupted_group_messages();
 
-    /// Yggdrasil spanning-tree diagnostics, JSON-encoded.
+    // Group chats (storage-backed)
+    [Throws=MimirError] void save_group_chat(i64 chat_id, string name, string description, bytes? avatar_bytes, bytes mediator_pubkey, bytes owner_pubkey, bytes shared_key);
+    StoredGroupChat? get_group_chat(i64 chat_id);
+    sequence<StoredGroupChat> get_group_chats();
+    [Throws=MimirError] void delete_group_chat(i64 chat_id);
+    [Throws=MimirError] void update_group_chat_name(i64 chat_id, string name);
+    [Throws=MimirError] void update_group_chat_description(i64 chat_id, string description);
+    [Throws=MimirError] string? update_group_chat_avatar(i64 chat_id, bytes avatar_bytes);
+    [Throws=MimirError] void set_group_chat_muted(i64 chat_id, boolean muted);
+    [Throws=MimirError] void set_group_chat_read_only(i64 chat_id, boolean read_only);
+    sequence<bytes> get_known_mediators();
+    i64 get_max_server_msg_id(i64 chat_id);
+    [Throws=MimirError] void reset_group_unread(i64 chat_id);
+
+    // Group messages (storage-backed)
+    [Throws=MimirError] i64 add_group_message(i64 chat_id, i64 server_msg_id, i64 guid, bytes author_pubkey, i64 send_time, i32 msg_type, boolean system, bytes data, i64 reply_to, boolean from_sync);
+    boolean check_group_message_exists(i64 chat_id, i64 guid);
+    sequence<StoredGroupMessage> get_group_messages(i64 chat_id, i64 before_id, i32 limit);
+    StoredMessage? get_group_message(i64 chat_id, i64 id);
+    StoredMessage? get_group_message_by_guid(i64 chat_id, i64 guid);
+    [Throws=MimirError] void update_group_message_server_id(i64 chat_id, i64 guid, i64 server_msg_id);
+    [Throws=MimirError] void set_group_message_delivered(i64 chat_id, i64 guid, boolean delivered);
+    [Throws=MimirError] void set_group_message_read(i64 chat_id, i64 id, boolean read);
+    [Throws=MimirError] void mark_all_group_read(i64 chat_id);
+    i64? get_first_unread_group_message_id(i64 chat_id);
+    string? delete_group_message_by_guid(i64 chat_id, i64 guid);
+    sequence<StoredGroupMessage> get_undelivered_group_messages(i64 chat_id);
+    StoredMessage? get_last_group_message(i64 chat_id);
+    [Throws=MimirError] void update_group_message_data(i64 chat_id, i64 guid, bytes data);
+    [Throws=MimirError] void change_group_message_guid(i64 chat_id, i64 old_guid, i64 new_guid);
+    sequence<string> clear_group_chat_history(i64 chat_id);
+
+    // Group members (storage-backed)
+    [Throws=MimirError] string? update_member_info(i64 chat_id, bytes pubkey, string? nickname, string? info, bytes? avatar_bytes);
+    StoredMember? get_member_info(i64 chat_id, bytes pubkey);
+    sequence<StoredMember> get_members(i64 chat_id);
+    i32 get_member_count(i64 chat_id);
+    i32 get_online_member_count(i64 chat_id);
+    boolean is_member_online(i64 chat_id, bytes pubkey);
+    [Throws=MimirError] void update_members_bulk(i64 chat_id, sequence<MemberUpdate> members);
+    [Throws=MimirError] void update_member_online(i64 chat_id, bytes pubkey, boolean online, i64 last_seen);
+    [Throws=MimirError] void delete_member(i64 chat_id, bytes pubkey);
+    i64 get_latest_member_update(i64 chat_id);
+    bytes? get_member_pubkey(i64 chat_id, i64 member_id);
+    string? get_member_nickname(i64 chat_id, i64 member_id);
+
+    // Invites (storage-backed)
+    [Throws=MimirError] i64 save_group_invite(i64 chat_id, i64 invite_id, bytes from_pubkey, i64 timestamp, string name, string description, bytes? avatar_bytes, bytes encrypted_data, bytes mediator_pubkey);
+    sequence<StoredInvite> get_pending_invites();
+    [Throws=MimirError] void update_invite_status(i64 invite_id, i32 status);
+    [Throws=MimirError] void delete_invite(i64 invite_id);
+
+    // Contact requests (storage-backed)
+    [Throws=MimirError] i64 add_contact_request(bytes pubkey, string message, string nickname, string info, bytes? avatar_bytes);
+    sequence<StoredContactRequest> get_contact_requests();
+    [Throws=MimirError] i64 accept_contact_request(i64 request_id);
+    [Throws=MimirError] void delete_contact_request(i64 request_id);
+
+    // Reactions — 1-to-1 (storage-backed)
+    sequence<Reaction> get_reactions_for_message(i64 contact_id, i64 target_guid);
+    string? get_user_reaction(i64 contact_id, i64 target_guid);
+    u32 get_unseen_reactions_count(i64 contact_id);
+    ReactionTarget? get_first_unseen_reaction(i64 contact_id);
+    [Throws=MimirError] void mark_reaction_as_seen(i64 contact_id, i64 reaction_guid);
+    u32 mark_reactions_as_seen_for_message(i64 contact_id, i64 target_guid);
+
+    // Reactions — group (storage-backed)
+    sequence<Reaction> get_reactions_for_group_message(i64 chat_id, i64 target_guid);
+    string? get_user_group_reaction(i64 chat_id, i64 target_guid);
+    u32 get_group_unseen_reactions_count(i64 chat_id);
+    ReactionTarget? get_first_unseen_group_reaction(i64 chat_id);
+    [Throws=MimirError] void mark_group_reaction_as_seen(i64 chat_id, i64 reaction_guid);
+    u32 mark_group_reactions_as_seen_for_message(i64 chat_id, i64 target_guid);
+
+    // Drafts (storage-backed)
+    [Throws=MimirError] void save_draft(i32 chat_type, i64 chat_id, string? text, string? media_uri, i32 media_type);
+    StoredDraft? get_draft(i32 chat_type, i64 chat_id);
+    [Throws=MimirError] void delete_draft(i32 chat_type, i64 chat_id);
+    i32 cleanup_old_drafts(i32 max_age_days);
+
+    // Diagnostics
     void retry_peers_now();
-
-    /// Add new peer to connect
-    void add_peer(string uri);
-
-    /// Remove one of added peers
-    void remove_peer(string uri);
-
-    /// Stop the node and close all connections.
-    void stop();
-};
-
-// ── Mediator / group-chat node ────────────────────────────────────────────────
-
-/// Manages connections to one or more mediator servers.
-///
-/// Shares the Yggdrasil identity from an existing `PeerNode`.
-/// All methods are thread-safe.
-interface MediatorNode {
-    /// Create and start the mediator node.
-    ///
-    /// `peer_node`      – Running PeerNode (its Ygg node + runtime are shared).
-    /// `mediator_port`  – Port mediator servers listen on.
-    /// `event_listener` – Receives all mediator events.
-    [Throws=MimirError]
-    constructor(
-        PeerNode               peer_node,
-        u16                    mediator_port,
-        MediatorEventListener  event_listener
-    );
-
-    // ── Connection ────────────────────────────────────────────────────────────
-
-    /// Dial a mediator.  Returns immediately; on_connected fires on success.
-    [Throws=MimirError]
-    void connect_to_mediator(bytes mediator_pubkey);
-
-    /// Probe all live mediator connections after Yggdrasil connectivity restores.
-    void check_connections();
-
-    /// Stop all mediator connections.
-    void stop();
-
-    // ── Group chat CRUD ───────────────────────────────────────────────────────
-
-    /// Create a new group chat (includes proof-of-work; may take a few seconds).
-    /// Returns the mediator-assigned chat ID.
-    [Throws=MimirError]
-    i64 create_chat(bytes mediator_pubkey, string name, string description, bytes? avatar);
-
-    [Throws=MimirError]
-    void delete_chat(bytes mediator_pubkey, i64 chat_id);
-
-    [Throws=MimirError]
-    void update_chat_info(bytes mediator_pubkey, i64 chat_id, string? name, string? description, bytes? avatar);
-
-    // ── Membership ────────────────────────────────────────────────────────────
-
-    [Throws=MimirError]
-    void add_user(bytes mediator_pubkey, i64 chat_id, bytes user_pubkey);
-
-    [Throws=MimirError]
-    void delete_user(bytes mediator_pubkey, i64 chat_id, bytes user_pubkey);
-
-    [Throws=MimirError]
-    void leave_chat(bytes mediator_pubkey, i64 chat_id);
-
-    /// Change a member's permission flags (ban, promote, demote).
-    [Throws=MimirError]
-    void change_member_status(bytes mediator_pubkey, i64 chat_id, bytes user_pubkey, u8 new_permissions);
-
-    // ── Messages ──────────────────────────────────────────────────────────────
-
-    /// Subscribe to push messages for `chat_id`.
-    /// Returns the server's last message ID.
-    [Throws=MimirError]
-    i64 subscribe(bytes mediator_pubkey, i64 chat_id);
-
-    /// Send an encrypted message blob.  Returns the server-assigned message ID.
-    /// `timestamp` must be milliseconds since epoch (e.g. System.currentTimeMillis()).
-    /// Rust converts it to seconds internally before sending.
-    [Throws=MimirError]
-    i64 send_group_message(bytes mediator_pubkey, i64 chat_id, i64 guid, i64 timestamp, bytes data);
-
-    /// Delete a message.  `guid` is the client-generated GUID originally passed to
-    /// send_group_message — NOT the server-assigned message_id returned by it.
-    [Throws=MimirError]
-    void delete_message(bytes mediator_pubkey, i64 chat_id, i64 guid);
-
-    [Throws=MimirError]
-    i64 get_last_message_id(bytes mediator_pubkey, i64 chat_id);
-
-    [Throws=MimirError]
-    sequence<GroupMessage> get_messages_since(bytes mediator_pubkey, i64 chat_id, i64 since_id, u32 limit);
-
-    // ── Invites ───────────────────────────────────────────────────────────────
-
-    /// Send an invite to `recipient_pubkey`.
-    /// `encrypted_data` is the AES-encrypted shared key for the recipient.
-    [Throws=MimirError]
-    void send_invite(bytes mediator_pubkey, i64 chat_id, bytes recipient_pubkey, bytes encrypted_data);
-
-    [Throws=MimirError]
-    void respond_to_invite(bytes mediator_pubkey, i64 chat_id, i64 invite_id, boolean accept);
-
-    // ── Member info ───────────────────────────────────────────────────────────
-
-    /// Push our pre-encrypted profile blob to the mediator.
-    [Throws=MimirError]
-    void update_member_info(bytes mediator_pubkey, i64 chat_id, bytes encrypted_blob, i64 timestamp);
-
-    [Throws=MimirError]
-    sequence<GroupMemberInfo> get_members_info(bytes mediator_pubkey, i64 chat_id, i64 since_timestamp);
-
-    [Throws=MimirError]
-    sequence<GroupMember> get_members(bytes mediator_pubkey, i64 chat_id);
-};
-
-// ── Files server node ─────────────────────────────────────────────────────────
-
-/// Manages encrypted file uploads and downloads through file servers.
-///
-/// Shares the Yggdrasil identity from an existing `PeerNode`.
-/// All methods are thread-safe.
-interface FilesNode {
-    /// Create a new FilesNode.
-    ///
-    /// `peer_node`       – Running PeerNode (its Ygg node + runtime are shared).
-    /// `files_port`      – Port file servers listen on.
-    /// `event_listener`  – Receives upload/download progress events.
-    [Throws=MimirError]
-    constructor(
-        PeerNode               peer_node,
-        u16                    files_port,
-        FilesEventListener     event_listener
-    );
-
-    /// Upload a file to the server.
-    /// Returns the 32-byte SHA-256 hash of the encrypted file.
-    ///
-    /// `server_pubkey`   – 32-byte public key of the file server.
-    /// `file_path`       – Path to the plaintext file on disk.
-    /// `message_guid`    – Client-generated message GUID for this file.
-    /// `encryption_key`  – 32-byte ChaCha20-Poly1305 key for encryption.
-    [Throws=MimirError]
-    bytes upload_file(bytes server_pubkey, string file_path, i64 message_guid, bytes encryption_key);
-
-    /// Download a file from the server and decrypt it to `dest_path`.
-    ///
-    /// `server_pubkey`   – 32-byte public key of the file server.
-    /// `file_hash`       – 32-byte SHA-256 hash of the encrypted file.
-    /// `message_guid`    – Client-generated message GUID.
-    /// `dest_path`       – Where to write the decrypted file.
-    /// `encryption_key`  – 32-byte ChaCha20-Poly1305 key for decryption.
-    [Throws=MimirError]
-    void download_file(bytes server_pubkey, bytes file_hash, i64 message_guid, string dest_path, bytes encryption_key);
-
-    /// Query file metadata from the server.
-    [Throws=MimirError]
-    FileInfo file_info(bytes server_pubkey, bytes file_hash);
-
-    /// Stop all cached file server connections.
-    void stop();
+    string get_peers_json();
+    void announce_to_trackers();
+    void set_ygg_peers(sequence<string> peers);
+    YggPeerInfo wait_for_peer_info(u64 timeout_ms);
 };

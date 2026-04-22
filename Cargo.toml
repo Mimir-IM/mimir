@@ -7,14 +7,16 @@ description = "Mimir messaging networking library (P2P + mediator)"
 license = "MPL-2.0"
 
 [dependencies]
-ygg_stream       = { git = "https://github.com/Revertron/ygg_stream", tag = "v0.2.8" }
+ygg_stream       = { path = "../ygg_stream" }
 tokio            = { version = "1", features = ["full"] }
 uniffi           = { version = "0.31.0", features = ["build", "cli"] }
 ed25519-dalek    = { version = "2", features = ["rand_core"] }
 rand             = "0.8"
 thiserror        = "2"
 serde_json       = "1"
+rusqlite         = { version = "0.32", features = ["bundled"] }
 hex              = "0.4"
+base64           = "0.22"
 tracing          = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # Group chat crypto
@@ -26,6 +28,9 @@ sha2             = "0.11"
 
 [target.'cfg(target_os = "android")'.dependencies]
 tracing-android = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
 
 [build-dependencies]
 uniffi = { version = "0.31.0", features = ["build"] }

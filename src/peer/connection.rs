@@ -630,6 +630,11 @@ async fn handle_incoming(
         }
 
         IncomingFrame::ContactRequest(req) => {
+            // Negative flags = explicitly blocked; drop even contact requests.
+            if *contact_flags < 0 {
+                tracing::debug!("Ignoring contact request from blocked peer {}", hex::encode(contact_key));
+                return Ok(());
+            }
             ctx.event_cb.on_contact_request(
                 contact_key.to_vec(),
                 req.message,

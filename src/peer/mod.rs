@@ -849,6 +849,27 @@ impl PeerNode {
             node.close().await;
         });
     }
+
+    /// Like [`stop`], but waits for the Yggdrasil node to finish closing
+    /// before returning. Use this before a backup/restore so the caller knows
+    /// no new inbound sessions can be established after the call returns.
+    /// Must be called from a non-Tokio thread (blocks on the runtime).
+    pub fn stop_and_wait(&self) {
+        let _ = self.stop_tx.send(());
+        let keys: Vec<[u8; 32]> = self
+            .state
+            .contacts
+            .lock()
+            .map(|m| m.keys().cloned().collect())
+            .unwrap_or_default();
+        for key in keys {
+            let _ = self.state.send_cmd(&key, OutgoingCmd::Disconnect);
+        }
+        let node = Arc::clone(&self.state.node);
+        self.rt.block_on(async move {
+            node.close().await;
+        });
+    }
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────

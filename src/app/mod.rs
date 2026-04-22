@@ -1,0 +1,1077 @@
+//! MimirApp — high-level integrated API wrapping PeerNode + MediatorNode + FilesNode + Storage.
+
+pub mod inner;
+pub mod member_info;
+pub(crate) mod info_provider;
+pub(crate) mod peer_handler;
+pub(crate) mod mediator_handler;
+pub(crate) mod files_handler;
+pub(crate) mod group_ops;
+pub mod send;
+
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex, OnceLock};
+use tracing::info;
+
+use crate::config::AppConfig;
+use crate::crypto;
+use crate::files::FilesNode;
+use crate::identity;
+use crate::mediator::MediatorNode;
+use crate::messages;
+use crate::peer::PeerNode;
+use crate::storage::*;
+use crate::types::{AndroidNetworkInterface, YggPeerInfo};
+use crate::MimirError;
+
+pub use inner::AppEventListener;
+use inner::AppInner;
+
+/// High-level Mimir application object.
+///
+/// Owns PeerNode, MediatorNode, FilesNode, and Storage internally.
+/// Callers interact through a simplified API and receive events via AppEventListener.
+pub struct MimirApp {
+    inner: Arc<AppInner>,
+}
+
+impl MimirApp {
+    /// Open the app in "storage-only" mode.
+    ///
+    /// - Opens/creates storage at `<data_dir>/mimir.db`
+    /// - Loads or generates an Ed25519 account
+    /// - Does **not** start any network layer (call `start` for that)
+    ///
+    /// This is cheap and synchronous — safe to run from `Application.onCreate`
+    /// so the UI can read the DB before the foreground service comes up.
+    pub fn open(data_dir: String) -> Result<Self, MimirError> {
+        let storage = MimirStorage::new(data_dir.clone())?;
+
+        // Load or create account.
+        let (_signing_key, pubkey) = match storage.get_account_privkey(1) {
+            Some(sk) => {
+                let kp = identity::keypair_from_seed(sk)?;
+                (kp.private_key, kp.public_key)
+            }
+            None => {
+                let kp = identity::generate_keypair();
+                storage.create_account(1, kp.private_key.clone(), kp.public_key.clone(), 0)?;
+                (kp.private_key, kp.public_key)
+            }
+        };
+
+        let inner = Arc::new(AppInner {
+            storage,
+            listener: OnceLock::new(),
+            config: OnceLock::new(),
+            data_dir,
+            peer_node: OnceLock::new(),
+            mediator_node: OnceLock::new(),
+            files_node: OnceLock::new(),
+            subscribed_chats: Mutex::new(HashSet::new()),
+            my_pubkey: pubkey.clone(),
+        });
+
+        info!("MimirApp opened (storage only), pubkey={}", hex::encode(&pubkey[..4]));
+        Ok(Self { inner })
+    }
+
+    /// Start the network layer: PeerNode, MediatorNode, FilesNode, tracker
+    /// announce, and the background sync / retry threads. Idempotent — a
+    /// second call returns Ok without re-initializing.
+    pub fn start(
+        &self,
+        config: AppConfig,
+        event_listener: Box<dyn AppEventListener>,
+    ) -> Result<(), MimirError> {
+        if self.inner.networking_started() {
+            return Ok(());
+        }
+
+        // Signing key was loaded in `open`; re-derive it from storage so `start`
+        // doesn't have to take it as a parameter.
+        let signing_key = self.inner.storage.get_account_privkey(1)
+            .ok_or_else(|| MimirError::Io("account not initialized".into()))?;
+
+        let listener: Arc<dyn AppEventListener> = Arc::from(event_listener);
+        self.inner.listener.set(listener).ok();
+        self.inner.config.set(config).ok();
+
+        let cfg = self.inner.config();
+
+        // Create internal handlers.
+        let info_prov = Box::new(info_provider::InternalInfoProvider { inner: self.inner.clone() });
+        let peer_handler = Box::new(peer_handler::InternalPeerHandler { inner: self.inner.clone() });
+
+        // Create PeerNode.
+        let peer_node = PeerNode::new(
+            signing_key,
+            None, // ephemeral key — PeerNode generates one
+            cfg.ygg_peers.clone(),
+            cfg.peer_port,
+            cfg.trackers.clone(),
+            cfg.multicast_enabled,
+            peer_handler,
+            info_prov,
+        )?;
+        let peer_arc = Arc::new(peer_node);
+        self.inner.peer_node.set(peer_arc.clone()).ok();
+
+        // Create MediatorNode.
+        let med_handler = Box::new(mediator_handler::InternalMediatorHandler { inner: self.inner.clone() });
+        let mediator_node = MediatorNode::new(
+            peer_arc.clone(),
+            cfg.mediator_port,
+            med_handler,
+        )?;
+        let med_arc = Arc::new(mediator_node);
+        self.inner.mediator_node.set(med_arc.clone()).ok();
+
+        // Create FilesNode.
+        let files_handler = Box::new(files_handler::InternalFilesHandler { inner: self.inner.clone() });
+        let files_node = FilesNode::new(
+            peer_arc.clone(),
+            cfg.files_port,
+            files_handler,
+        )?;
+        let files_arc = Arc::new(files_node);
+        self.inner.files_node.set(files_arc).ok();
+
+        // Announce to trackers.
+        peer_arc.announce_to_trackers();
+
+        // Connect to known mediators in background.
+        let inner2 = self.inner.clone();
+        std::thread::spawn(move || {
+            let mediators = inner2.storage.get_known_mediators();
+            for mpk in mediators {
+                if let Some(m) = inner2.mediator() {
+                    let _ = m.connect_to_mediator(mpk);
+                }
+            }
+        });
+
+        // Periodic retry loop: connect to contacts with unsent P2P messages.
+        let inner3 = self.inner.clone();
+        std::thread::spawn(move || {
+            // Wait for PeerNode to finish initializing.
+            std::thread::sleep(std::time::Duration::from_secs(5));
+            loop {
+                retry_unsent_connections(&inner3);
+                std::thread::sleep(std::time::Duration::from_secs(60));
+            }
+        });
+
+        info!("MimirApp networking started");
+        Ok(())
+    }
+
+    // ── Lifecycle ────────────────────────────────────────────────────────────
+
+    pub fn set_network_online(&self, online: bool) {
+        if let Some(peer) = self.inner.peer() {
+            peer.set_network_online(online);
+        }
+    }
+
+    pub fn update_network_interfaces(&self, interfaces: Vec<AndroidNetworkInterface>) {
+        if let Some(peer) = self.inner.peer() {
+            peer.update_network_interfaces(interfaces);
+        }
+    }
+
+    pub fn stop(&self) {
+        if let Some(files) = self.inner.files() {
+            files.stop();
+        }
+        if let Some(med) = self.inner.mediator() {
+            med.stop();
+        }
+        if let Some(peer) = self.inner.peer() {
+            peer.stop();
+        }
+    }
+
+    /// Synchronously tear down every network connection: file-server clients,
+    /// mediator sessions, contact sessions, and the underlying Yggdrasil node.
+    /// After this returns, no new packets can arrive — so no network-driven
+    /// writes to storage can happen. Intended as a pre-backup / pre-restore
+    /// barrier; the `MimirApp` itself stays valid so storage calls still work.
+    ///
+    /// A small post-shutdown sleep gives any handler that already popped a
+    /// packet off the wire time to finish its storage write (typically
+    /// microseconds). Must be called from a non-Tokio thread.
+    pub fn close_all_connections(&self) {
+        if let Some(files) = self.inner.files() { files.stop(); }
+        if let Some(med)   = self.inner.mediator() { med.stop(); }
+        if let Some(peer)  = self.inner.peer() { peer.stop_and_wait(); }
+
+        // Drain window for in-flight handlers that already read a frame.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+
+    // ── Identity ─────────────────────────────────────────────────────────────
+
+    pub fn public_key(&self) -> Vec<u8> {
+        self.inner.my_pubkey.clone()
+    }
+
+    pub fn ephemeral_key(&self) -> Vec<u8> {
+        self.inner.peer().map(|p| p.ephemeral_key()).unwrap_or_default()
+    }
+
+    // ── P2P messaging ────────────────────────────────────────────────────────
+
+    pub fn send_message(
+        &self, pubkey: Vec<u8>, guid: i64, reply_to: i64,
+        send_time: i64, msg_type: i32, data: Vec<u8>,
+    ) -> Result<(), MimirError> {
+        // Store outgoing message.
+        self.inner.storage.add_message(
+            pubkey.clone(), guid, reply_to, false, false,
+            send_time, 0, msg_type, data.clone(),
+        )?;
+        // Send via PeerNode.
+        if let Some(peer) = self.inner.peer() {
+            peer.send_message(pubkey, guid, reply_to, send_time, 0, msg_type, data)?;
+        }
+        Ok(())
+    }
+
+    pub fn connect_to_contact(&self, pubkey: Vec<u8>) -> Result<(), MimirError> {
+        if let Some(peer) = self.inner.peer() {
+            peer.connect_to_contact(pubkey)?;
+        }
+        Ok(())
+    }
+
+    pub fn disconnect_contact(&self, pubkey: Vec<u8>) {
+        if let Some(peer) = self.inner.peer() {
+            peer.disconnect_contact(pubkey);
+        }
+    }
+
+    pub fn send_contact_request(&self, pubkey: Vec<u8>, message: String) -> Result<(), MimirError> {
+        if let Some(peer) = self.inner.peer() {
+            peer.send_contact_request(pubkey, message)?;
+        }
+        Ok(())
+    }
+
+    pub fn send_contact_response(&self, pubkey: Vec<u8>, accepted: bool) -> Result<(), MimirError> {
+        if let Some(peer) = self.inner.peer() {
+            peer.send_contact_response(pubkey.clone(), accepted)?;
+        }
+        if accepted {
+            let _ = self.inner.storage.add_contact(pubkey, String::new());
+        }
+        Ok(())
+    }
+
+    pub fn request_file(&self, pubkey: Vec<u8>, guid: i64, name: String, hash: String, size: i64) -> Result<(), MimirError> {
+        if let Some(peer) = self.inner.peer() {
+            peer.request_file(pubkey, guid, name, hash, size)?;
+        }
+        Ok(())
+    }
+
+    /// Download a file attached to a group message via the file server. The
+    /// message's data blob must be a JSON object with `server`, `hash`, and
+    /// `key` fields — all hex-encoded — produced by the group-chat file upload
+    /// flow. Delegates the actual transfer to `FilesNode`.
+    pub fn download_group_file(&self, chat_id: i64, guid: i64, dest_path: String) -> Result<(), MimirError> {
+        let files = self.inner.files()
+            .ok_or_else(|| MimirError::Connection("files node not ready".into()))?;
+        let msg = self.inner.storage.get_group_message_by_guid(chat_id, guid)
+            .ok_or_else(|| MimirError::Protocol(format!("group message {guid} not found in chat {chat_id}")))?;
+        let data = msg.data
+            .ok_or_else(|| MimirError::Protocol("group message has no metadata".into()))?;
+        let meta: serde_json::Value = serde_json::from_slice(&data)
+            .map_err(|e| MimirError::Protocol(format!("invalid file metadata JSON: {e}")))?;
+
+        let server_hex = meta.get("server").and_then(|v| v.as_str())
+            .ok_or_else(|| MimirError::Protocol("missing 'server' field".into()))?;
+        let hash_hex = meta.get("hash").and_then(|v| v.as_str())
+            .ok_or_else(|| MimirError::Protocol("missing 'hash' field".into()))?;
+        let key_str = meta.get("key").and_then(|v| v.as_str())
+            .ok_or_else(|| MimirError::Protocol("missing 'key' field".into()))?;
+
+        let server_pubkey = hex::decode(server_hex)
+            .map_err(|e| MimirError::Protocol(format!("invalid server hex: {e}")))?;
+        let file_hash = hex::decode(hash_hex)
+            .map_err(|e| MimirError::Protocol(format!("invalid hash hex: {e}")))?;
+        let encryption_key = decode_file_key(key_str)?;
+
+        files.download_file(server_pubkey, file_hash, guid, dest_path, encryption_key)
+    }
+
+    /// Current state of a group chat subscription. Mirrors the strings emitted
+    /// by `on_group_chat_status`: `READ_ONLY`, `SUBSCRIBED`, or `CONNECTING`.
+    /// (`DISCONNECTED` is only a transient event; after the initial subscribe
+    /// attempt the chat is either subscribed or still trying.)
+    pub fn get_group_chat_status(&self, chat_id: i64) -> String {
+        if let Some(chat) = self.inner.storage.get_group_chat(chat_id) {
+            if chat.read_only {
+                return "READ_ONLY".into();
+            }
+        }
+        let subscribed = self.inner.subscribed_chats.lock().unwrap().contains(&chat_id);
+        if subscribed { "SUBSCRIBED".into() } else { "CONNECTING".into() }
+    }
+
+    // ── Calls ────────────────────────────────────────────────────────────────
+
+    pub fn start_call(&self, pubkey: Vec<u8>) -> Result<(), MimirError> {
+        if let Some(peer) = self.inner.peer() {
+            peer.start_call(pubkey)?;
+        }
+        Ok(())
+    }
+
+    pub fn answer_call(&self, pubkey: Vec<u8>, accept: bool) -> Result<(), MimirError> {
+        if let Some(peer) = self.inner.peer() {
+            peer.answer_call(pubkey, accept)?;
+        }
+        Ok(())
+    }
+
+    pub fn hangup_call(&self) -> Result<(), MimirError> {
+        // PeerNode needs the pubkey — get it from current state.
+        // For now, caller must track the active call pubkey.
+        // This is a simplification; the full impl would track it internally.
+        Ok(())
+    }
+
+    pub fn hangup_call_with(&self, pubkey: Vec<u8>) -> Result<(), MimirError> {
+        if let Some(peer) = self.inner.peer() {
+            peer.hangup_call(pubkey)?;
+        }
+        Ok(())
+    }
+
+    pub fn send_call_packet(&self, pubkey: Vec<u8>, data: Vec<u8>) -> Result<(), MimirError> {
+        if let Some(peer) = self.inner.peer() {
+            peer.send_call_packet(pubkey, data)?;
+        }
+        Ok(())
+    }
+
+    // ── Groups ───────────────────────────────────────────────────────────────
+
+    pub fn create_group(&self, name: String, description: String, avatar: Option<Vec<u8>>) -> Result<i64, MimirError> {
+        let mediator = self.inner.mediator().ok_or(MimirError::Connection("no mediator".into()))?;
+        // Use first known mediator, or first from config.
+        let mediators = self.inner.storage.get_known_mediators();
+        let mediator_pk = mediators.first()
+            .cloned()
+            .ok_or(MimirError::Connection("no mediators configured".into()))?;
+
+        let shared_key = crypto::generate_shared_key();
+        let chat_id = mediator.create_chat(mediator_pk.clone(), name.clone(), description.clone(), avatar.clone())?;
+
+        self.inner.storage.save_group_chat(
+            chat_id, name, description, avatar,
+            mediator_pk.clone(), self.inner.my_pubkey.clone(), shared_key,
+        )?;
+
+        // Subscribe.
+        let inner = self.inner.clone();
+        let mpk = mediator_pk.clone();
+        std::thread::spawn(move || {
+            group_ops::subscribe_and_sync(&inner, chat_id, &mpk);
+        });
+
+        Ok(chat_id)
+    }
+
+    pub fn send_group_message(
+        &self, chat_id: i64, guid: i64, reply_to: i64,
+        send_time: i64, msg_type: i32, data: Vec<u8>,
+    ) -> Result<i64, MimirError> {
+        let mediator = self.inner.mediator().ok_or(MimirError::Connection("no mediator".into()))?;
+        let chat = self.inner.storage.get_group_chat(chat_id)
+            .ok_or(MimirError::Io(format!("chat {chat_id} not found")))?;
+
+        // Serialize and encrypt.
+        let serialized = messages::serialize_group_payload(guid, reply_to, send_time, 0, msg_type, data.clone());
+        let encrypted = crypto::encrypt_message_internal(&serialized, &chat.shared_key)?;
+
+        // Store locally first.
+        let local_id = self.inner.storage.add_group_message(
+            chat_id, 0, guid, self.inner.my_pubkey.clone(),
+            send_time, msg_type, false, data, reply_to, false,
+        )?;
+
+        // Send to mediator.
+        let server_id = mediator.send_group_message(
+            chat.mediator_pubkey, chat_id, guid, send_time, encrypted,
+        )?;
+        let _ = self.inner.storage.update_group_message_server_id(chat_id, guid, server_id);
+        let _ = self.inner.storage.set_group_message_delivered(chat_id, guid, true);
+
+        Ok(local_id)
+    }
+
+    pub fn delete_group_message(&self, chat_id: i64, guid: i64) -> Result<(), MimirError> {
+        let mediator = self.inner.mediator().ok_or(MimirError::Connection("no mediator".into()))?;
+        let chat = self.inner.storage.get_group_chat(chat_id)
+            .ok_or(MimirError::Io(format!("chat {chat_id} not found")))?;
+        mediator.delete_message(chat.mediator_pubkey, chat_id, guid)?;
+        Ok(())
+    }
+
+    pub fn subscribe_to_chat(&self, chat_id: i64) -> Result<(), MimirError> {
+        let chat = self.inner.storage.get_group_chat(chat_id)
+            .ok_or(MimirError::Io(format!("chat {chat_id} not found")))?;
+        if let Some(mediator) = self.inner.mediator() {
+            let _ = mediator.connect_to_mediator(chat.mediator_pubkey.clone());
+        }
+        let inner = self.inner.clone();
+        let mpk = chat.mediator_pubkey;
+        std::thread::spawn(move || {
+            group_ops::subscribe_and_sync(&inner, chat_id, &mpk);
+        });
+        Ok(())
+    }
+
+    pub fn invite_to_group(&self, chat_id: i64, pubkey: Vec<u8>) -> Result<(), MimirError> {
+        let mediator = self.inner.mediator().ok_or(MimirError::Connection("no mediator".into()))?;
+        let chat = self.inner.storage.get_group_chat(chat_id)
+            .ok_or(MimirError::Io(format!("chat {chat_id} not found")))?;
+
+        // Encrypt shared key for recipient.
+        let encrypted_key = crypto::encrypt_shared_key(chat.shared_key, pubkey.clone())?;
+
+        mediator.send_invite(chat.mediator_pubkey, chat_id, pubkey, encrypted_key)?;
+        Ok(())
+    }
+
+    pub fn accept_group_invite(&self, invite_id: i64) -> Result<(), MimirError> {
+        let invites = self.inner.storage.get_pending_invites();
+        let invite = invites.iter().find(|i| i.id == invite_id)
+            .ok_or(MimirError::Io("invite not found".into()))?;
+
+        let mediator = self.inner.mediator().ok_or(MimirError::Connection("no mediator".into()))?;
+
+        // Decrypt shared key from invite.
+        let privkey = self.inner.storage.get_account_privkey(1)
+            .ok_or(MimirError::Crypto("no account".into()))?;
+        let shared_key = crypto::decrypt_shared_key(invite.encrypted_data.clone(), privkey)?;
+
+        // Respond to invite. Use the mediator pubkey saved with the invite on
+        // receipt — falling back to the first-known-mediator heuristic only for
+        // legacy invites that pre-date the stored column.
+        let chat_id = invite.chat_id;
+        let mediator_pk = if invite.mediator_pubkey.is_empty() {
+            self.inner.storage.get_known_mediators()
+                .into_iter().next()
+                .unwrap_or_default()
+        } else {
+            invite.mediator_pubkey.clone()
+        };
+
+        mediator.respond_to_invite(mediator_pk.clone(), chat_id, invite_id, true)?;
+
+        // Load the invite's avatar (if any) so the new group_chats row keeps it
+        // — otherwise the chat would reset to a blank avatar after accept.
+        let avatar_bytes = if invite.chat_avatar.is_empty() {
+            None
+        } else {
+            std::fs::read(self.inner.storage.resolve_avatar_path(&invite.chat_avatar)).ok()
+        };
+
+        // Save chat and subscribe.
+        self.inner.storage.save_group_chat(
+            chat_id, invite.chat_name.clone(), invite.chat_description.clone(),
+            avatar_bytes, mediator_pk.clone(), vec![], shared_key,
+        )?;
+        self.inner.storage.update_invite_status(invite_id, 1)?;
+
+        let inner = self.inner.clone();
+        std::thread::spawn(move || {
+            group_ops::subscribe_and_sync(&inner, chat_id, &mediator_pk);
+        });
+
+        Ok(())
+    }
+
+    pub fn leave_group(&self, chat_id: i64) -> Result<(), MimirError> {
+        let mediator = self.inner.mediator().ok_or(MimirError::Connection("no mediator".into()))?;
+        let chat = self.inner.storage.get_group_chat(chat_id)
+            .ok_or(MimirError::Io(format!("chat {chat_id} not found")))?;
+
+        let result = mediator.leave_chat(chat.mediator_pubkey, chat_id);
+        // Clean up locally regardless of server response.
+        {
+            let mut subs = self.inner.subscribed_chats.lock().unwrap();
+            subs.remove(&chat_id);
+        }
+        self.inner.storage.delete_group_chat(chat_id)?;
+        self.inner.listener().on_group_chat_status(chat_id, "LEFT".into());
+        result?;
+        Ok(())
+    }
+
+    pub fn delete_group(&self, chat_id: i64) -> Result<(), MimirError> {
+        let mediator = self.inner.mediator().ok_or(MimirError::Connection("no mediator".into()))?;
+        let chat = self.inner.storage.get_group_chat(chat_id)
+            .ok_or(MimirError::Io(format!("chat {chat_id} not found")))?;
+
+        mediator.delete_chat(chat.mediator_pubkey, chat_id)?;
+        {
+            let mut subs = self.inner.subscribed_chats.lock().unwrap();
+            subs.remove(&chat_id);
+        }
+        self.inner.storage.delete_group_chat(chat_id)?;
+        Ok(())
+    }
+
+    pub fn ban_member(&self, chat_id: i64, pubkey: Vec<u8>) -> Result<(), MimirError> {
+        let mediator = self.inner.mediator().ok_or(MimirError::Connection("no mediator".into()))?;
+        let chat = self.inner.storage.get_group_chat(chat_id)
+            .ok_or(MimirError::Io(format!("chat {chat_id} not found")))?;
+        mediator.change_member_status(chat.mediator_pubkey, chat_id, pubkey.clone(), 0)?;
+        let _ = self.inner.storage.delete_member(chat_id, pubkey);
+        self.inner.listener().on_group_members_changed(chat_id);
+        Ok(())
+    }
+
+    pub fn change_member_role(&self, chat_id: i64, pubkey: Vec<u8>, permissions: u8) -> Result<(), MimirError> {
+        let mediator = self.inner.mediator().ok_or(MimirError::Connection("no mediator".into()))?;
+        let chat = self.inner.storage.get_group_chat(chat_id)
+            .ok_or(MimirError::Io(format!("chat {chat_id} not found")))?;
+        mediator.change_member_status(chat.mediator_pubkey, chat_id, pubkey, permissions)?;
+        self.inner.listener().on_group_members_changed(chat_id);
+        Ok(())
+    }
+
+    pub fn update_group_info(
+        &self, chat_id: i64, name: Option<String>,
+        description: Option<String>, avatar: Option<Vec<u8>>,
+    ) -> Result<(), MimirError> {
+        let mediator = self.inner.mediator().ok_or(MimirError::Connection("no mediator".into()))?;
+        let chat = self.inner.storage.get_group_chat(chat_id)
+            .ok_or(MimirError::Io(format!("chat {chat_id} not found")))?;
+        mediator.update_chat_info(chat.mediator_pubkey, chat_id, name.clone(), description.clone(), avatar.clone())?;
+        if let Some(n) = name { let _ = self.inner.storage.update_group_chat_name(chat_id, n); }
+        if let Some(d) = description { let _ = self.inner.storage.update_group_chat_description(chat_id, d); }
+        if let Some(a) = avatar { let _ = self.inner.storage.update_group_chat_avatar(chat_id, a); }
+        Ok(())
+    }
+
+    // ── Queries ──────────────────────────────────────────────────────────────
+
+    pub fn get_contacts(&self) -> Vec<StoredContact> {
+        self.inner.storage.get_contacts()
+    }
+
+    pub fn get_messages(&self, contact_id: i64, before_id: i64, limit: i32) -> Vec<StoredMessage> {
+        self.inner.storage.get_messages(contact_id, before_id, limit)
+    }
+
+    pub fn get_group_chats(&self) -> Vec<StoredGroupChat> {
+        self.inner.storage.get_group_chats()
+    }
+
+    pub fn get_group_messages(&self, chat_id: i64, before_id: i64, limit: i32) -> Vec<StoredGroupMessage> {
+        self.inner.storage.get_group_messages(chat_id, before_id, limit)
+    }
+
+    pub fn get_group_members(&self, chat_id: i64) -> Vec<StoredMember> {
+        self.inner.storage.get_members(chat_id)
+    }
+
+    pub fn get_pending_invites(&self) -> Vec<StoredInvite> {
+        self.inner.storage.get_pending_invites()
+    }
+
+    pub fn get_contact_requests(&self) -> Vec<StoredContactRequest> {
+        self.inner.storage.get_contact_requests()
+    }
+
+    pub fn get_unread_count(&self, contact_id: i64) -> i32 {
+        self.inner.storage.get_unread_count(contact_id)
+    }
+
+    // ── Account ───────────────────────────────────────────────────────────────
+
+    pub fn get_account(&self, id: i32) -> Option<StoredAccount> {
+        self.inner.storage.get_account(id)
+    }
+
+    pub fn update_account_name(&self, id: i32, name: String) -> Result<(), MimirError> {
+        self.inner.storage.update_account_name(id, name)
+    }
+
+    pub fn update_account_info(&self, id: i32, info: String) -> Result<(), MimirError> {
+        self.inner.storage.update_account_info(id, info)
+    }
+
+    pub fn update_account_avatar(&self, id: i32, avatar_bytes: Vec<u8>) -> Result<String, MimirError> {
+        self.inner.storage.update_account_avatar(id, avatar_bytes)
+    }
+
+    // ── Contact queries ──────────────────────────────────────────────────────
+
+    pub fn get_contact(&self, id: i64) -> Option<StoredContact> {
+        self.inner.storage.get_contact(id)
+    }
+
+    pub fn get_contact_by_pubkey(&self, pubkey: Vec<u8>) -> Option<StoredContact> {
+        self.inner.storage.get_contact_by_pubkey(pubkey)
+    }
+
+    pub fn get_contact_id(&self, pubkey: Vec<u8>) -> i64 {
+        self.inner.storage.get_contact_id(pubkey)
+    }
+
+    pub fn add_contact(&self, pubkey: Vec<u8>, name: String) -> Result<i64, MimirError> {
+        self.inner.storage.add_contact(pubkey, name)
+    }
+
+    pub fn remove_contact(&self, id: i64) -> Result<(), MimirError> {
+        self.inner.storage.remove_contact(id)
+    }
+
+    pub fn is_contact_muted(&self, id: i64) -> bool {
+        self.inner.storage.is_contact_muted(id)
+    }
+
+    pub fn set_contact_muted(&self, id: i64, muted: bool) -> Result<(), MimirError> {
+        self.inner.storage.set_contact_muted(id, muted)
+    }
+
+    // ── Group chat queries ───────────────────────────────────────────────────
+
+    pub fn get_group_chat(&self, chat_id: i64) -> Option<StoredGroupChat> {
+        self.inner.storage.get_group_chat(chat_id)
+    }
+
+    pub fn get_member_count(&self, chat_id: i64) -> i32 {
+        self.inner.storage.get_member_count(chat_id)
+    }
+
+    pub fn get_member_info(&self, chat_id: i64, pubkey: Vec<u8>) -> Option<StoredMember> {
+        self.inner.storage.get_member_info(chat_id, pubkey)
+    }
+
+    pub fn get_member_nickname(&self, chat_id: i64, member_id: i64) -> Option<String> {
+        self.inner.storage.get_member_nickname(chat_id, member_id)
+    }
+
+    pub fn get_member_pubkey(&self, chat_id: i64, member_id: i64) -> Option<Vec<u8>> {
+        self.inner.storage.get_member_pubkey(chat_id, member_id)
+    }
+
+    pub fn set_group_chat_muted(&self, chat_id: i64, muted: bool) -> Result<(), MimirError> {
+        self.inner.storage.set_group_chat_muted(chat_id, muted)
+    }
+
+    // ── Message queries ──────────────────────────────────────────────────────
+
+    pub fn get_message(&self, id: i64) -> Option<StoredMessage> {
+        self.inner.storage.get_message(id)
+    }
+
+    pub fn get_message_by_guid(&self, guid: i64) -> Option<StoredMessage> {
+        self.inner.storage.get_message_by_guid(guid)
+    }
+
+    pub fn get_group_message(&self, chat_id: i64, id: i64) -> Option<StoredMessage> {
+        self.inner.storage.get_group_message(chat_id, id)
+    }
+
+    pub fn get_group_message_by_guid(&self, chat_id: i64, guid: i64) -> Option<StoredMessage> {
+        self.inner.storage.get_group_message_by_guid(chat_id, guid)
+    }
+
+    pub fn delete_message(&self, id: i64) -> Option<String> {
+        self.inner.storage.delete_message(id)
+    }
+
+    pub fn generate_guid(&self, time: i64, data: Vec<u8>) -> i64 {
+        self.inner.storage.generate_guid(time, data)
+    }
+
+    pub fn set_message_read(&self, contact_id: i64, message_id: i64, read: bool) -> Result<(), MimirError> {
+        self.inner.storage.set_message_read(contact_id, message_id, read)
+    }
+
+    pub fn mark_all_read(&self, contact_id: i64) -> Result<(), MimirError> {
+        self.inner.storage.mark_all_read(contact_id)
+    }
+
+    pub fn set_group_message_read(&self, chat_id: i64, id: i64, read: bool) -> Result<(), MimirError> {
+        self.inner.storage.set_group_message_read(chat_id, id, read)
+    }
+
+    pub fn mark_all_group_read(&self, chat_id: i64) -> Result<(), MimirError> {
+        self.inner.storage.mark_all_group_read(chat_id)
+    }
+
+    pub fn get_first_unread_id(&self, contact_id: i64) -> Option<i64> {
+        self.inner.storage.get_first_unread_id(contact_id)
+    }
+
+    pub fn delete_group_chat(&self, chat_id: i64) -> Result<(), MimirError> {
+        self.inner.storage.delete_group_chat(chat_id)
+    }
+
+    // ── Drafts ───────────────────────────────────────────────────────────────
+
+    pub fn save_draft(&self, chat_type: i32, chat_id: i64, text: Option<String>, media_uri: Option<String>, media_type: i32) -> Result<(), MimirError> {
+        self.inner.storage.save_draft(chat_type, chat_id, text, media_uri, media_type)
+    }
+
+    pub fn get_draft(&self, chat_type: i32, chat_id: i64) -> Option<StoredDraft> {
+        self.inner.storage.get_draft(chat_type, chat_id)
+    }
+
+    pub fn delete_draft(&self, chat_type: i32, chat_id: i64) -> Result<(), MimirError> {
+        self.inner.storage.delete_draft(chat_type, chat_id)
+    }
+
+    // ── Diagnostics ──────────────────────────────────────────────────────────
+
+    pub fn retry_peers_now(&self) {
+        if let Some(peer) = self.inner.peer() {
+            peer.retry_peers_now();
+        }
+    }
+
+    pub fn get_peers_json(&self) -> String {
+        self.inner.peer().map(|p| p.get_peers_json()).unwrap_or_default()
+    }
+
+    pub fn announce_to_trackers(&self) {
+        if let Some(peer) = self.inner.peer() {
+            peer.announce_to_trackers();
+        }
+    }
+
+    pub fn set_ygg_peers(&self, peers: Vec<String>) {
+        if let Some(peer) = self.inner.peer() {
+            peer.set_ygg_peers(peers);
+        }
+    }
+
+    pub fn wait_for_peer_info(&self, timeout_ms: u64) -> YggPeerInfo {
+        self.inner.peer().map(|p| p.wait_for_peer_info(timeout_ms))
+            .unwrap_or(YggPeerInfo { uri: None, cost: 0, failures: 0 })
+    }
+
+    // ── Storage pass-throughs ────────────────────────────────────────────────
+    // One-line delegations to self.inner.storage. MimirApp is the single FFI
+    // entry point; MimirStorage is no longer exported across the boundary.
+
+    // Account
+    pub fn get_account_updated_at(&self, id: i32) -> i64 {
+        self.inner.storage.get_account_updated_at(id)
+    }
+
+    // Contacts
+    pub fn rename_contact(&self, id: i64, name: String, is_local_rename: bool) -> Result<(), MimirError> {
+        self.inner.storage.rename_contact(id, name, is_local_rename)
+    }
+    pub fn update_contact_info(&self, id: i64, info: String) -> Result<(), MimirError> {
+        self.inner.storage.update_contact_info(id, info)
+    }
+    pub fn update_contact_avatar(&self, id: i64, avatar_bytes: Vec<u8>) -> Result<Option<String>, MimirError> {
+        self.inner.storage.update_contact_avatar(id, avatar_bytes)
+    }
+    pub fn get_contact_update_time(&self, pubkey: Vec<u8>) -> i64 {
+        self.inner.storage.get_contact_update_time(pubkey)
+    }
+    pub fn get_contact_flags(&self, pubkey: Vec<u8>) -> i32 {
+        self.inner.storage.get_contact_flags(pubkey)
+    }
+    pub fn block_contact(&self, pubkey: Vec<u8>) -> Result<(), MimirError> {
+        self.inner.storage.block_contact(pubkey)
+    }
+    pub fn unblock_contact(&self, pubkey: Vec<u8>) -> Result<(), MimirError> {
+        self.inner.storage.unblock_contact(pubkey)
+    }
+    pub fn is_contact_blocked(&self, pubkey: Vec<u8>) -> bool {
+        self.inner.storage.is_contact_blocked(pubkey)
+    }
+    pub fn get_blocked_contacts(&self) -> Vec<Vec<u8>> {
+        self.inner.storage.get_blocked_contacts()
+    }
+
+    // Peer addresses
+    pub fn save_peer_address(&self, pubkey: Vec<u8>, address: String, port: i32, client_id: i32, priority: i32, expiration: i64) -> Result<(), MimirError> {
+        self.inner.storage.save_peer_address(pubkey, address, port, client_id, priority, expiration)
+    }
+    pub fn get_peer_addresses(&self, pubkey: Vec<u8>) -> Vec<PeerAddress> {
+        self.inner.storage.get_peer_addresses(pubkey)
+    }
+    pub fn remove_expired_addresses(&self) -> i32 {
+        self.inner.storage.remove_expired_addresses()
+    }
+
+    // Messages (1-to-1)
+    pub fn add_message(&self, contact_pubkey: Vec<u8>, guid: i64, reply_to: i64, incoming: bool, delivered: bool, send_time: i64, edit_time: i64, msg_type: i32, data: Vec<u8>) -> Result<i64, MimirError> {
+        self.inner.storage.add_message(contact_pubkey, guid, reply_to, incoming, delivered, send_time, edit_time, msg_type, data)
+    }
+    pub fn get_unsent_messages(&self, contact_pubkey: Vec<u8>) -> Vec<i64> {
+        self.inner.storage.get_unsent_messages(contact_pubkey)
+    }
+    pub fn get_contacts_with_unsent(&self) -> Vec<Vec<u8>> {
+        self.inner.storage.get_contacts_with_unsent()
+    }
+    pub fn set_message_delivered(&self, contact_pubkey: Vec<u8>, guid: i64, delivered: bool) -> Result<(), MimirError> {
+        self.inner.storage.set_message_delivered(contact_pubkey, guid, delivered)
+    }
+    pub fn update_message_data(&self, guid: i64, data: Vec<u8>) -> Result<(), MimirError> {
+        self.inner.storage.update_message_data(guid, data)
+    }
+    pub fn get_last_message(&self, contact_id: i64) -> Option<StoredMessage> {
+        self.inner.storage.get_last_message(contact_id)
+    }
+    pub fn clear_contact_history(&self, contact_id: i64) -> Vec<String> {
+        self.inner.storage.clear_contact_history(contact_id)
+    }
+    pub fn get_all_file_items(&self) -> Vec<FileItem> {
+        self.inner.storage.get_all_file_items()
+    }
+    pub fn fix_corrupted_group_messages(&self) -> FixStats {
+        self.inner.storage.fix_corrupted_group_messages()
+    }
+
+    // Group chats
+    pub fn save_group_chat(&self, chat_id: i64, name: String, description: String, avatar_bytes: Option<Vec<u8>>, mediator_pubkey: Vec<u8>, owner_pubkey: Vec<u8>, shared_key: Vec<u8>) -> Result<(), MimirError> {
+        self.inner.storage.save_group_chat(chat_id, name, description, avatar_bytes, mediator_pubkey, owner_pubkey, shared_key)
+    }
+    pub fn update_group_chat_name(&self, chat_id: i64, name: String) -> Result<(), MimirError> {
+        self.inner.storage.update_group_chat_name(chat_id, name)
+    }
+    pub fn update_group_chat_description(&self, chat_id: i64, description: String) -> Result<(), MimirError> {
+        self.inner.storage.update_group_chat_description(chat_id, description)
+    }
+    pub fn update_group_chat_avatar(&self, chat_id: i64, avatar_bytes: Vec<u8>) -> Result<Option<String>, MimirError> {
+        self.inner.storage.update_group_chat_avatar(chat_id, avatar_bytes)
+    }
+    pub fn set_group_chat_read_only(&self, chat_id: i64, read_only: bool) -> Result<(), MimirError> {
+        self.inner.storage.set_group_chat_read_only(chat_id, read_only)
+    }
+    pub fn get_known_mediators(&self) -> Vec<Vec<u8>> {
+        self.inner.storage.get_known_mediators()
+    }
+    pub fn get_max_server_msg_id(&self, chat_id: i64) -> i64 {
+        self.inner.storage.get_max_server_msg_id(chat_id)
+    }
+    pub fn reset_group_unread(&self, chat_id: i64) -> Result<(), MimirError> {
+        self.inner.storage.reset_group_unread(chat_id)
+    }
+
+    // Group messages
+    pub fn add_group_message(&self, chat_id: i64, server_msg_id: i64, guid: i64, author_pubkey: Vec<u8>, send_time: i64, msg_type: i32, system: bool, data: Vec<u8>, reply_to: i64, from_sync: bool) -> Result<i64, MimirError> {
+        self.inner.storage.add_group_message(chat_id, server_msg_id, guid, author_pubkey, send_time, msg_type, system, data, reply_to, from_sync)
+    }
+    pub fn check_group_message_exists(&self, chat_id: i64, guid: i64) -> bool {
+        self.inner.storage.check_group_message_exists(chat_id, guid)
+    }
+    pub fn update_group_message_server_id(&self, chat_id: i64, guid: i64, server_msg_id: i64) -> Result<(), MimirError> {
+        self.inner.storage.update_group_message_server_id(chat_id, guid, server_msg_id)
+    }
+    pub fn set_group_message_delivered(&self, chat_id: i64, guid: i64, delivered: bool) -> Result<(), MimirError> {
+        self.inner.storage.set_group_message_delivered(chat_id, guid, delivered)
+    }
+    pub fn get_first_unread_group_message_id(&self, chat_id: i64) -> Option<i64> {
+        self.inner.storage.get_first_unread_group_message_id(chat_id)
+    }
+    pub fn delete_group_message_by_guid(&self, chat_id: i64, guid: i64) -> Option<String> {
+        self.inner.storage.delete_group_message_by_guid(chat_id, guid)
+    }
+    pub fn get_undelivered_group_messages(&self, chat_id: i64) -> Vec<StoredGroupMessage> {
+        self.inner.storage.get_undelivered_group_messages(chat_id)
+    }
+    pub fn get_last_group_message(&self, chat_id: i64) -> Option<StoredMessage> {
+        self.inner.storage.get_last_group_message(chat_id)
+    }
+    pub fn update_group_message_data(&self, chat_id: i64, guid: i64, data: Vec<u8>) -> Result<(), MimirError> {
+        self.inner.storage.update_group_message_data(chat_id, guid, data)
+    }
+    pub fn change_group_message_guid(&self, chat_id: i64, old_guid: i64, new_guid: i64) -> Result<(), MimirError> {
+        self.inner.storage.change_group_message_guid(chat_id, old_guid, new_guid)
+    }
+    pub fn clear_group_chat_history(&self, chat_id: i64) -> Vec<String> {
+        self.inner.storage.clear_group_chat_history(chat_id)
+    }
+
+    // Group members
+    pub fn update_member_info(&self, chat_id: i64, pubkey: Vec<u8>, nickname: Option<String>, info: Option<String>, avatar_bytes: Option<Vec<u8>>) -> Result<Option<String>, MimirError> {
+        self.inner.storage.update_member_info(chat_id, pubkey, nickname, info, avatar_bytes)
+    }
+    pub fn get_members(&self, chat_id: i64) -> Vec<StoredMember> {
+        self.inner.storage.get_members(chat_id)
+    }
+    pub fn get_online_member_count(&self, chat_id: i64) -> i32 {
+        self.inner.storage.get_online_member_count(chat_id)
+    }
+    pub fn is_member_online(&self, chat_id: i64, pubkey: Vec<u8>) -> bool {
+        self.inner.storage.is_member_online(chat_id, pubkey)
+    }
+    pub fn update_members_bulk(&self, chat_id: i64, members: Vec<MemberUpdate>) -> Result<(), MimirError> {
+        self.inner.storage.update_members_bulk(chat_id, members)
+    }
+    pub fn update_member_online(&self, chat_id: i64, pubkey: Vec<u8>, online: bool, last_seen: i64) -> Result<(), MimirError> {
+        self.inner.storage.update_member_online(chat_id, pubkey, online, last_seen)
+    }
+    pub fn delete_member(&self, chat_id: i64, pubkey: Vec<u8>) -> Result<(), MimirError> {
+        self.inner.storage.delete_member(chat_id, pubkey)
+    }
+    pub fn get_latest_member_update(&self, chat_id: i64) -> i64 {
+        self.inner.storage.get_latest_member_update(chat_id)
+    }
+
+    // Invites
+    pub fn save_group_invite(&self, chat_id: i64, invite_id: i64, from_pubkey: Vec<u8>, timestamp: i64, name: String, description: String, avatar_bytes: Option<Vec<u8>>, encrypted_data: Vec<u8>, mediator_pubkey: Vec<u8>) -> Result<i64, MimirError> {
+        self.inner.storage.save_group_invite(chat_id, invite_id, from_pubkey, timestamp, name, description, avatar_bytes, encrypted_data, mediator_pubkey)
+    }
+    pub fn update_invite_status(&self, invite_id: i64, status: i32) -> Result<(), MimirError> {
+        self.inner.storage.update_invite_status(invite_id, status)
+    }
+    pub fn delete_invite(&self, invite_id: i64) -> Result<(), MimirError> {
+        self.inner.storage.delete_invite(invite_id)
+    }
+
+    // Contact requests
+    pub fn add_contact_request(&self, pubkey: Vec<u8>, message: String, nickname: String, info: String, avatar_bytes: Option<Vec<u8>>) -> Result<i64, MimirError> {
+        self.inner.storage.add_contact_request(pubkey, message, nickname, info, avatar_bytes)
+    }
+    pub fn accept_contact_request(&self, request_id: i64) -> Result<i64, MimirError> {
+        self.inner.storage.accept_contact_request(request_id)
+    }
+    pub fn delete_contact_request(&self, request_id: i64) -> Result<(), MimirError> {
+        self.inner.storage.delete_contact_request(request_id)
+    }
+
+    // Reactions (1-to-1)
+    pub fn get_reactions_for_message(&self, contact_id: i64, target_guid: i64) -> Vec<Reaction> {
+        self.inner.storage.get_reactions_for_message(contact_id, target_guid)
+    }
+    pub fn get_user_reaction(&self, contact_id: i64, target_guid: i64) -> Option<String> {
+        self.inner.storage.get_user_reaction(contact_id, target_guid)
+    }
+    pub fn get_unseen_reactions_count(&self, contact_id: i64) -> u32 {
+        self.inner.storage.get_unseen_reactions_count(contact_id)
+    }
+    pub fn get_first_unseen_reaction(&self, contact_id: i64) -> Option<ReactionTarget> {
+        self.inner.storage.get_first_unseen_reaction(contact_id)
+    }
+    pub fn mark_reaction_as_seen(&self, contact_id: i64, reaction_guid: i64) -> Result<(), MimirError> {
+        self.inner.storage.mark_reaction_as_seen(contact_id, reaction_guid)
+    }
+    pub fn mark_reactions_as_seen_for_message(&self, contact_id: i64, target_guid: i64) -> u32 {
+        self.inner.storage.mark_reactions_as_seen_for_message(contact_id, target_guid)
+    }
+
+    // Reactions (group)
+    pub fn get_reactions_for_group_message(&self, chat_id: i64, target_guid: i64) -> Vec<Reaction> {
+        self.inner.storage.get_reactions_for_group_message(chat_id, target_guid)
+    }
+    pub fn get_user_group_reaction(&self, chat_id: i64, target_guid: i64) -> Option<String> {
+        self.inner.storage.get_user_group_reaction(chat_id, target_guid)
+    }
+    pub fn get_group_unseen_reactions_count(&self, chat_id: i64) -> u32 {
+        self.inner.storage.get_group_unseen_reactions_count(chat_id)
+    }
+    pub fn get_first_unseen_group_reaction(&self, chat_id: i64) -> Option<ReactionTarget> {
+        self.inner.storage.get_first_unseen_group_reaction(chat_id)
+    }
+    pub fn mark_group_reaction_as_seen(&self, chat_id: i64, reaction_guid: i64) -> Result<(), MimirError> {
+        self.inner.storage.mark_group_reaction_as_seen(chat_id, reaction_guid)
+    }
+    pub fn mark_group_reactions_as_seen_for_message(&self, chat_id: i64, target_guid: i64) -> u32 {
+        self.inner.storage.mark_group_reactions_as_seen_for_message(chat_id, target_guid)
+    }
+
+    // Drafts
+    pub fn cleanup_old_drafts(&self, max_age_days: i32) -> i32 {
+        self.inner.storage.cleanup_old_drafts(max_age_days)
+    }
+
+    // Migration
+    pub fn migrate_from_android(&self, old_db_path: String) -> Result<bool, MimirError> {
+        self.inner.storage.migrate_from_android(old_db_path)
+    }
+
+    // Maintenance
+    pub fn checkpoint(&self) -> Result<(), MimirError> {
+        self.inner.storage.checkpoint()
+    }
+    pub fn backup_to(&self, dest_path: String) -> Result<(), MimirError> {
+        self.inner.storage.backup_to(dest_path)
+    }
+}
+
+/// Decode a file-attachment encryption key from its metadata string.
+///
+/// The wire format is currently **base64** (`Base64.encodeToString(..., NO_WRAP)`
+/// on the Android sender side). Hex is also accepted so that we can migrate to
+/// the protocol-standard encoding later without breaking this release:
+///
+/// 1. **This release:** decoder accepts both, sender keeps writing base64 so
+///    older peers that only know base64 can still decode us.
+/// 2. **Once the accepts-both build is widely deployed:** flip the sender to
+///    hex (matching `server`/`hash` and every other 32-byte blob in the protocol).
+/// 3. **Eventually:** drop the base64 branch.
+fn decode_file_key(s: &str) -> Result<Vec<u8>, MimirError> {
+    // Hex-encoded 32-byte key: 64 chars, all [0-9a-fA-F].
+    if s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return hex::decode(s)
+            .map_err(|e| MimirError::Protocol(format!("invalid key hex: {e}")));
+    }
+    // Legacy base64 fallback.
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD
+        .decode(s)
+        .map_err(|e| MimirError::Protocol(format!("key is neither hex nor base64: {e}")))
+}
+
+/// Periodic task: find contacts with unsent messages and try to connect.
+/// Once connected, `InternalPeerHandler::on_contact_connected` resends automatically.
+fn retry_unsent_connections(inner: &AppInner) {
+    let peer = match inner.peer() {
+        Some(p) => p,
+        None => return,
+    };
+    let contacts_with_unsent = inner.storage.get_contacts_with_unsent();
+    if contacts_with_unsent.is_empty() {
+        return;
+    }
+    info!("Retrying connections for {} contacts with unsent messages", contacts_with_unsent.len());
+    for pubkey in contacts_with_unsent {
+        if let Err(e) = peer.connect_to_contact(pubkey) {
+            tracing::debug!("retry connect failed: {e}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decode_file_key;
+
+    #[test]
+    fn decode_file_key_accepts_hex() {
+        let key = [0x42u8; 32];
+        let hex = hex::encode(key);
+        assert_eq!(decode_file_key(&hex).unwrap(), key.to_vec());
+    }
+
+    #[test]
+    fn decode_file_key_accepts_legacy_base64() {
+        // Mimics android.util.Base64.encodeToString(key, Base64.NO_WRAP).
+        use base64::Engine;
+        let key = [0x17u8; 32];
+        let b64 = base64::engine::general_purpose::STANDARD.encode(key);
+        assert_eq!(decode_file_key(&b64).unwrap(), key.to_vec());
+    }
+
+    #[test]
+    fn decode_file_key_rejects_garbage() {
+        assert!(decode_file_key("definitely not a key !@#").is_err());
+    }
+}
