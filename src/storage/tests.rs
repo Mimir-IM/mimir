@@ -169,7 +169,7 @@ mod tests {
             fake_pubkey(0x80), fake_pubkey(0x81), vec![0x90; 32],
         ).unwrap();
         s.add_group_message(
-            4001, 1, 500, fake_pubkey(0x82), 7000, 0, false, b"hello group".to_vec(), 0, false,
+            4001, 1, 500, fake_pubkey(0x82), &[], 7000, 0, false, b"hello group".to_vec(), 0, false,
         ).unwrap();
         assert!(s.check_group_message_exists(4001, 500));
         assert!(!s.check_group_message_exists(4001, 501));
@@ -183,7 +183,7 @@ mod tests {
             fake_pubkey(0xA0), fake_pubkey(0xA1), vec![0xB0; 32],
         ).unwrap();
         let id = s.add_group_message(
-            5001, 1, 600, fake_pubkey(0xA2), 8000, 0, false, b"msg1".to_vec(), 0, false,
+            5001, 1, 600, fake_pubkey(0xA2), &[], 8000, 0, false, b"msg1".to_vec(), 0, false,
         ).unwrap();
         assert_eq!(s.get_group_chat(5001).unwrap().unread_count, 1);
         s.set_group_message_read(5001, id, true).unwrap();
@@ -345,7 +345,7 @@ mod tests {
         s.update_member_info(chat_id, author.clone(), Some("A".into()), None, None).unwrap();
         let gfile = br#"{"name":"c.bin","originalName":"log.txt","size":256,"mimeType":"text/plain"}"#;
         s.add_group_message(chat_id, 10, s.generate_guid(4, gfile.to_vec()),
-            author.clone(), 250, 3, false, gfile.to_vec(), 0, true).unwrap();
+            author.clone(), &[], 250, 3, false, gfile.to_vec(), 0, true).unwrap();
 
         let items = s.get_all_file_items();
         assert_eq!(items.len(), 3);
@@ -401,13 +401,13 @@ mod tests {
 
         // System message (should be skipped).
         s.add_group_message(chat_id, 10, s.generate_guid(1, b"sys".to_vec()),
-            author.clone(), 1, 1000, true, b"sys".to_vec(), 0, false).unwrap();
+            author.clone(), &[], 1, 1000, true, b"sys".to_vec(), 0, false).unwrap();
         // Normal unread.
         let normal_id = s.add_group_message(chat_id, 11, s.generate_guid(2, b"hello".to_vec()),
-            author.clone(), 2, 0, false, b"hello".to_vec(), 0, false).unwrap();
+            author.clone(), &[], 2, 0, false, b"hello".to_vec(), 0, false).unwrap();
         // Reaction (should be skipped).
         s.add_group_message(chat_id, 12, s.generate_guid(3, br#"{"emoji":"x"}"#.to_vec()),
-            author.clone(), 3, 10, false, br#"{"emoji":"x"}"#.to_vec(), 0, false).unwrap();
+            author.clone(), &[], 3, 10, false, br#"{"emoji":"x"}"#.to_vec(), 0, false).unwrap();
 
         assert_eq!(s.get_first_unread_group_message_id(chat_id), Some(normal_id));
 
@@ -430,7 +430,7 @@ mod tests {
         // Row 1: already-clean JSON (should be left alone)
         let clean = br#"{"name":"a.jpg","originalName":"pic.jpg","size":100}"#;
         s.add_group_message(chat_id, 1, s.generate_guid(1, clean.to_vec()),
-            author.clone(), 1, 1, false, clean.to_vec(), 0, true).unwrap();
+            author.clone(), &[], 1, 1, false, clean.to_vec(), 0, true).unwrap();
 
         // Row 2: legacy wire format [jsonSize(u32 BE)][JSON][fileBytes]
         let inner = br#"{"originalName":"doc.pdf","size":9}"#; // note: no "name" field
@@ -439,12 +439,12 @@ mod tests {
         wire.extend_from_slice(inner);
         wire.extend_from_slice(b"FILEBYTES");
         s.add_group_message(chat_id, 2, s.generate_guid(2, wire.clone()),
-            author.clone(), 2, 3, false, wire, 0, true).unwrap();
+            author.clone(), &[], 2, 3, false, wire, 0, true).unwrap();
 
         // Row 3: total garbage
         let garbage = vec![0xFF, 0xFE, 0xFD, 0x00];
         s.add_group_message(chat_id, 3, s.generate_guid(3, garbage.clone()),
-            author.clone(), 3, 1, false, garbage, 0, true).unwrap();
+            author.clone(), &[], 3, 1, false, garbage, 0, true).unwrap();
 
         let stats = s.fix_corrupted_group_messages();
         assert_eq!(stats.scanned, 3);
@@ -638,10 +638,10 @@ mod tests {
         s.update_member_info(chat_id, author.clone(), Some("Alice".into()), None, None).unwrap();
 
         // Add a text + an attachment message.
-        s.add_group_message(chat_id, 50, s.generate_guid(1, b"hi".to_vec()), author.clone(),
+        s.add_group_message(chat_id, 50, s.generate_guid(1, b"hi".to_vec()), author.clone(), &[],
             1, 0, false, b"hi".to_vec(), 0, true).unwrap();
         let img = br#"{"name":"g.jpg"}"#;
-        s.add_group_message(chat_id, 51, s.generate_guid(2, img.to_vec()), author.clone(),
+        s.add_group_message(chat_id, 51, s.generate_guid(2, img.to_vec()), author.clone(), &[],
             2, 1, false, img.to_vec(), 0, true).unwrap();
 
         let before = s.get_group_chat(chat_id).unwrap();
@@ -677,15 +677,15 @@ mod tests {
 
         // My outgoing message in the group.
         let my_guid = s.generate_guid(1, b"hi all".to_vec());
-        s.add_group_message(chat_id, 0, my_guid, me.clone(), 1, 0, false, b"hi all".to_vec(), 0, false).unwrap();
+        s.add_group_message(chat_id, 0, my_guid, me.clone(), &me, 1, 0, false, b"hi all".to_vec(), 0, false).unwrap();
 
         // Alice & Bob each add a reaction.
         let a_data = reaction_json("\u{2764}", my_guid);
         let a_guid = s.generate_guid(10, a_data.clone());
-        s.add_group_message(chat_id, 100, a_guid, alice.clone(), 10, 10, false, a_data, my_guid, false).unwrap();
+        s.add_group_message(chat_id, 100, a_guid, alice.clone(), &me, 10, 10, false, a_data, my_guid, false).unwrap();
         let b_data = reaction_json("\u{2764}", my_guid);
         let b_guid = s.generate_guid(11, b_data.clone());
-        s.add_group_message(chat_id, 101, b_guid, bob.clone(), 11, 10, false, b_data, my_guid, false).unwrap();
+        s.add_group_message(chat_id, 101, b_guid, bob.clone(), &me, 11, 10, false, b_data, my_guid, false).unwrap();
 
         let reactions = s.get_reactions_for_group_message(chat_id, my_guid);
         assert_eq!(reactions.len(), 1);

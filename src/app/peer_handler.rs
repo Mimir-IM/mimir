@@ -95,8 +95,12 @@ impl PeerEventListener for InternalPeerHandler {
         send_time: i64, edit_time: i64, msg_type: i32,
         meta_json: String, file_path: String,
     ) {
-        // Move file to final location.
-        let files_dir = std::path::Path::new(&self.inner.data_dir).join("files");
+        // Move file into the attachments dir — the SAME place the UI reads from
+        // and outgoing attachments are staged (`<filesDir>/files`). Using
+        // `data_dir/files` instead would orphan the download in a directory the
+        // app never looks in. `attachments_dir()` matches `get_files_dir()` (where
+        // the temp was written), so this is normally a same-directory rename.
+        let files_dir = std::path::PathBuf::from(self.inner.attachments_dir());
         let _ = std::fs::create_dir_all(&files_dir);
 
         if let Ok(json) = serde_json::from_str::<serde_json::Value>(&meta_json) {
@@ -111,11 +115,18 @@ impl PeerEventListener for InternalPeerHandler {
             }
         }
 
-        // Store the message with metadata.
-        let _ = self.inner.storage.add_message(
-            pubkey.clone(), guid, reply_to, true, true,
-            send_time, edit_time, msg_type, meta_json.as_bytes().to_vec(),
-        );
+        // For P2P file responses (4001) the original message already exists with
+        // the authoritative metadata (correct type, originalName, mimeType). Adding
+        // a row here would create a duplicate carrying the wrong type and only a
+        // subset of the metadata — that both clutters the chat with raw-JSON rows
+        // and breaks the guid→row lookup used to refresh the original message.
+        // Persist only for any other (non file-response) type.
+        if msg_type != crate::peer::protocol::MSG_TYPE_FILE_RESPONSE {
+            let _ = self.inner.storage.add_message(
+                pubkey.clone(), guid, reply_to, true, true,
+                send_time, edit_time, msg_type, meta_json.as_bytes().to_vec(),
+            );
+        }
         self.inner.listener().on_file_received(pubkey, guid, meta_json, file_path);
     }
 

@@ -91,3 +91,21 @@ pub struct MemberInfoData {
     pub encrypted_blob: Vec<u8>,
     pub timestamp:      i64,
 }
+
+/// One participant in a group call, as reported by the call-mediator in
+/// CALL_PARTICIPANT_UPDATE.
+#[derive(Debug, Clone)]
+pub struct GroupCallParticipant {
+    pub pubkey:       Vec<u8>,
+    pub display_name: String,
+    pub audio_config: Vec<u8>,
+    pub joined_at:    i64,
+}
+
+/// Return type for `MimirApp::create_group_call`. Gives the Android layer
+/// everything it needs to compose the `mimir://gc/...` invite link.
+#[derive(Debug, Clone)]
+pub struct GroupCallSession {
+    pub session_id:  Vec<u8>,
+    pub session_key: Vec<u8>,
+}

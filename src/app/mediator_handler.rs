@@ -21,6 +21,11 @@ impl MediatorEventListener for InternalMediatorHandler {
 
     fn on_connected(&self, mediator_pubkey: Vec<u8>) {
         info!("Connected to mediator {}", hex::encode(&mediator_pubkey[..4]));
+        // Surface auth success to the UI immediately. For users with zero
+        // group chats this is the only signal that the mediator pipeline is
+        // healthy — the per-chat `on_group_chat_status(SUBSCRIBED)` events
+        // never fire for them.
+        self.inner.listener().on_mediator_authenticated(mediator_pubkey.clone());
         let inner = self.inner.clone();
         let mpk = mediator_pubkey.clone();
         std::thread::spawn(move || {
@@ -167,6 +172,9 @@ impl MediatorEventListener for InternalMediatorHandler {
 
     fn on_disconnected(&self, mediator_pubkey: Vec<u8>) {
         info!("Mediator disconnected: {}", hex::encode(&mediator_pubkey[..4]));
+        // Counterpart to on_mediator_authenticated — the UI flips the status
+        // dot back to disconnected immediately, even if no chats exist.
+        self.inner.listener().on_mediator_disconnected(mediator_pubkey.clone());
         let chats = self.inner.storage.get_group_chats();
         let mut subs = self.inner.subscribed_chats.lock().unwrap();
         let mut affected = 0;
@@ -206,7 +214,7 @@ fn handle_push_message(
             error!("Decrypt failed for msg {guid}: {e}");
             // Store error placeholder.
             let _ = inner.storage.add_group_message(
-                chat_id, message_id, guid, author, timestamp,
+                chat_id, message_id, guid, author, &inner.my_pubkey, timestamp,
                 0, false, b"<Can't decrypt the message>".to_vec(), 0, false,
             );
             return;
@@ -229,7 +237,7 @@ fn handle_push_message(
 
     // Store.
     match inner.storage.add_group_message(
-        chat_id, message_id, payload.guid, author,
+        chat_id, message_id, payload.guid, author, &inner.my_pubkey,
         payload.send_time, payload.msg_type, false,
         validated, payload.reply_to, false,
     ) {
@@ -287,7 +295,7 @@ fn handle_system_message(
     let mediator_pk = inner.storage.get_group_chat(chat_id)
         .map(|c| c.mediator_pubkey).unwrap_or_default();
     let _ = inner.storage.add_group_message(
-        chat_id, message_id, guid, mediator_pk,
+        chat_id, message_id, guid, mediator_pk, &inner.my_pubkey,
         timestamp, 1000, true, body, 0, false,
     );
 }

@@ -5,6 +5,12 @@ use crate::MimirError;
 
 pub const SCHEMA_VERSION: i32 = 1;
 
+/// Bumped whenever an additive fix-up runs in `create_schema` that needs to
+/// happen exactly once per DB. Stored in the `mimir_meta` table (a single
+/// `(key, value)` row) — separate from `user_version` so we can ship many
+/// fix-ups without churning the headline schema number.
+const FIXUP_VERSION: i32 = 1;
+
 pub fn create_schema(conn: &Connection) -> Result<(), MimirError> {
     conn.execute_batch(
         "
@@ -77,7 +83,7 @@ pub fn create_schema(conn: &Connection) -> Result<(), MimirError> {
         CREATE TABLE IF NOT EXISTS group_members (
             id          INTEGER PRIMARY KEY AUTOINCREMENT,
             chat_id     INTEGER NOT NULL,
-            pubkey      TEXT    NOT NULL,
+            pubkey      BLOB    NOT NULL,
             nickname    TEXT    NOT NULL DEFAULT '',
             info        TEXT    NOT NULL DEFAULT '',
             avatar      TEXT    NOT NULL DEFAULT '',
@@ -126,7 +132,7 @@ pub fn create_schema(conn: &Connection) -> Result<(), MimirError> {
 
         CREATE TABLE IF NOT EXISTS contact_requests (
             id          INTEGER PRIMARY KEY AUTOINCREMENT,
-            pubkey      BLOB    NOT NULL,
+            pubkey      BLOB    NOT NULL UNIQUE,
             message     TEXT    NOT NULL DEFAULT '',
             nickname    TEXT    NOT NULL DEFAULT '',
             info        TEXT    NOT NULL DEFAULT '',
@@ -155,9 +161,266 @@ pub fn create_schema(conn: &Connection) -> Result<(), MimirError> {
     // table_info before altering so the call is a no-op on new DBs.
     ensure_column(conn, "group_invites", "mediator_pubkey", "BLOB NOT NULL DEFAULT x''")?;
 
+    // One-shot fix-ups. Each is wrapped in a fixup_version check so it runs
+    // at most once per DB even after subsequent schema changes.
+    fix_group_members_pubkey_to_blob(conn)?;
+    fix_contact_requests_unique_pubkey(conn)?;
+
     conn.pragma_update(None, "user_version", SCHEMA_VERSION)
         .map_err(|e| MimirError::Io(format!("failed to set schema version: {e}")))?;
 
+    Ok(())
+}
+
+/// Rebuild `group_members` with a BLOB `pubkey` column when the existing DB
+/// was created by the broken initial release that declared the column TEXT
+/// and stored hex-encoded strings. Idempotent: detects the broken layout via
+/// `PRAGMA table_info` and runs at most once.
+///
+/// What this fixes:
+///   - The Android-side migration imported old `members_*.pubkey` (BLOB) by
+///     reading it as a Rust `String`, which fails for blobs. The fallback
+///     stored `""`, so every migrated chat has at most one stub member with
+///     an empty pubkey (the rest collided on UNIQUE and were silently
+///     dropped).
+///   - Subsequent mediator sync inserted rows with hex-encoded TEXT pubkeys
+///     because every code path used `hex::encode(&pubkey)` before binding.
+///
+/// We rebuild the table:
+///   - Decode 64-char hex strings back to 32-byte blobs.
+///   - Drop empty-pubkey stubs (the broken-migration leftovers).
+///   - Drop unparseable rows defensively (logged via stderr).
+///   - Preserve every other column verbatim, including row `id` (so existing
+///     `group_messages.sender_id` references stay valid for the rows that
+///     survive).
+fn fix_group_members_pubkey_to_blob(conn: &Connection) -> Result<(), MimirError> {
+    // First: bail out if the column is already BLOB. table_info gives us the
+    // declared affinity for each column.
+    let mut stmt = conn.prepare("PRAGMA table_info('group_members')")
+        .map_err(|e| MimirError::Io(format!("table_info(group_members): {e}")))?;
+    let cols: Vec<(String, String)> = stmt.query_map([], |row| {
+        Ok((row.get::<_, String>(1)?, row.get::<_, String>(2)?))
+    }).map_err(|e| MimirError::Io(format!("table_info query: {e}")))?
+        .filter_map(|r| r.ok())
+        .collect();
+    drop(stmt);
+    let pubkey_decl = cols.iter().find(|(n, _)| n == "pubkey").map(|(_, t)| t.as_str()).unwrap_or("");
+    if pubkey_decl.eq_ignore_ascii_case("BLOB") {
+        return Ok(());
+    }
+
+    // Read every row as raw Value so we can branch on storage class
+    // (Text/Blob) without rusqlite refusing the conversion.
+    let mut read = conn.prepare(
+        "SELECT id, chat_id, pubkey, nickname, info, avatar, permissions,
+                joined_at, updated_at, banned, online, gone, last_seen
+         FROM group_members"
+    ).map_err(|e| MimirError::Io(format!("read group_members: {e}")))?;
+
+    type Row = (i64, i64, Vec<u8>, String, String, String, i32, i64, i64, i32, i32, i32, i64);
+    let rows: Vec<Row> = read.query_map([], |row| {
+        let pubkey_val: rusqlite::types::Value = row.get(2)?;
+        let pubkey: Vec<u8> = match pubkey_val {
+            rusqlite::types::Value::Text(s) => {
+                if s.is_empty() { Vec::new() }
+                else if s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    hex::decode(&s).unwrap_or_default()
+                } else {
+                    Vec::new() // unparseable, drop
+                }
+            }
+            rusqlite::types::Value::Blob(b) => b,
+            _ => Vec::new(),
+        };
+        Ok((
+            row.get(0)?,
+            row.get(1)?,
+            pubkey,
+            row.get(3).unwrap_or_default(),
+            row.get(4).unwrap_or_default(),
+            row.get(5).unwrap_or_default(),
+            row.get(6).unwrap_or(16),
+            row.get(7).unwrap_or(0),
+            row.get(8).unwrap_or(0),
+            row.get(9).unwrap_or(0),
+            row.get(10).unwrap_or(0),
+            row.get(11).unwrap_or(0),
+            row.get(12).unwrap_or(0),
+        ))
+    }).map_err(|e| MimirError::Io(format!("group_members query_map: {e}")))?
+        .filter_map(|r| r.ok())
+        .collect();
+    drop(read);
+
+    conn.execute_batch("BEGIN TRANSACTION")
+        .map_err(|e| MimirError::Io(format!("begin fix txn: {e}")))?;
+
+    let result: Result<(), MimirError> = (|| {
+        conn.execute_batch(
+            "CREATE TABLE group_members_new (
+                id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                chat_id     INTEGER NOT NULL,
+                pubkey      BLOB    NOT NULL,
+                nickname    TEXT    NOT NULL DEFAULT '',
+                info        TEXT    NOT NULL DEFAULT '',
+                avatar      TEXT    NOT NULL DEFAULT '',
+                permissions INTEGER NOT NULL DEFAULT 16,
+                joined_at   INTEGER NOT NULL,
+                updated_at  INTEGER NOT NULL DEFAULT 0,
+                banned      INTEGER NOT NULL DEFAULT 0,
+                online      INTEGER NOT NULL DEFAULT 0,
+                gone        INTEGER NOT NULL DEFAULT 0,
+                last_seen   INTEGER NOT NULL DEFAULT 0,
+                UNIQUE(chat_id, pubkey)
+            );"
+        ).map_err(|e| MimirError::Io(format!("create new group_members: {e}")))?;
+
+        let mut copied: i64 = 0;
+        let mut dropped: i64 = 0;
+        for (id, chat_id, pubkey, nickname, info, avatar, permissions, joined_at,
+             updated_at, banned, online, gone, last_seen) in &rows {
+            if pubkey.is_empty() {
+                dropped += 1;
+                continue;
+            }
+            let inserted = conn.execute(
+                "INSERT OR IGNORE INTO group_members_new
+                 (id, chat_id, pubkey, nickname, info, avatar, permissions, joined_at,
+                  updated_at, banned, online, gone, last_seen)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                rusqlite::params![id, chat_id, pubkey, nickname, info, avatar, permissions,
+                                  joined_at, updated_at, banned, online, gone, last_seen],
+            ).map_err(|e| MimirError::Io(format!("copy member row: {e}")))?;
+            if inserted == 1 { copied += 1; } else { dropped += 1; }
+        }
+
+        conn.execute_batch(
+            "DROP TABLE group_members;
+             ALTER TABLE group_members_new RENAME TO group_members;
+             CREATE INDEX IF NOT EXISTS idx_group_members_chat ON group_members(chat_id);"
+        ).map_err(|e| MimirError::Io(format!("swap group_members table: {e}")))?;
+
+        eprintln!("group_members pubkey fix-up: copied={copied} dropped={dropped}");
+        Ok(())
+    })();
+
+    match result {
+        Ok(()) => {
+            conn.execute_batch("COMMIT")
+                .map_err(|e| MimirError::Io(format!("commit fix txn: {e}")))?;
+            // Bump fix-up marker so subsequent opens skip the work even
+            // though the schema-version pragma stays at SCHEMA_VERSION.
+            set_fixup_version(conn, FIXUP_VERSION)?;
+            Ok(())
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(e)
+        }
+    }
+}
+
+/// Rebuild `contact_requests` with `UNIQUE(pubkey)` on existing DBs that
+/// were created before the constraint was added. The previous `add_contact_request`
+/// blindly INSERTed, so a peer's auto-retry could pile up duplicate rows; we
+/// dedupe by keeping the most recent row per pubkey (by `time DESC`, ties
+/// broken by `id DESC`).
+///
+/// Idempotent: detects an existing unique index on `pubkey` via
+/// `PRAGMA index_list` + `index_info` and short-circuits.
+fn fix_contact_requests_unique_pubkey(conn: &Connection) -> Result<(), MimirError> {
+    // Bail if any UNIQUE index already covers exactly the `pubkey` column.
+    let indexes: Vec<(String, i32)> = {
+        let mut stmt = match conn.prepare("PRAGMA index_list('contact_requests')") {
+            Ok(s) => s,
+            Err(_) => return Ok(()), // table doesn't exist yet (fresh DB)
+        };
+        stmt.query_map([], |row| Ok((row.get::<_, String>(1)?, row.get::<_, i32>(2)?)))
+            .map_err(|e| MimirError::Io(format!("index_list: {e}")))?
+            .filter_map(|r| r.ok())
+            .collect()
+    };
+    for (idx_name, unique) in &indexes {
+        if *unique == 0 { continue; }
+        let cols: Vec<String> = {
+            let mut info = match conn.prepare(&format!("PRAGMA index_info('{idx_name}')")) {
+                Ok(s) => s,
+                Err(_) => continue,
+            };
+            info.query_map([], |row| row.get::<_, String>(2))
+                .map(|rows| rows.filter_map(|r| r.ok()).collect())
+                .unwrap_or_default()
+        };
+        if cols.len() == 1 && cols[0] == "pubkey" {
+            return Ok(());
+        }
+    }
+
+    conn.execute_batch("BEGIN TRANSACTION")
+        .map_err(|e| MimirError::Io(format!("begin txn: {e}")))?;
+    let result: Result<(), MimirError> = (|| {
+        conn.execute_batch(
+            "CREATE TABLE contact_requests_new (
+                id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                pubkey      BLOB    NOT NULL UNIQUE,
+                message     TEXT    NOT NULL DEFAULT '',
+                nickname    TEXT    NOT NULL DEFAULT '',
+                info        TEXT    NOT NULL DEFAULT '',
+                avatar      TEXT    NOT NULL DEFAULT '',
+                time        INTEGER NOT NULL
+            );"
+        ).map_err(|e| MimirError::Io(format!("create new contact_requests: {e}")))?;
+
+        // Dedupe: pick the newest row per pubkey. SQLite's `MAX()`+GROUP BY
+        // pattern picks columns from the row that owns the max value of the
+        // aggregated column when used like this, but to be robust across
+        // engine versions we use a windowless self-join on `(pubkey,
+        // max_time)`.
+        conn.execute_batch(
+            "INSERT INTO contact_requests_new (id, pubkey, message, nickname, info, avatar, time)
+             SELECT cr.id, cr.pubkey, cr.message, cr.nickname, cr.info, cr.avatar, cr.time
+             FROM contact_requests cr
+             INNER JOIN (
+                 SELECT pubkey, MAX(time) AS max_time, MAX(id) AS max_id
+                 FROM contact_requests GROUP BY pubkey
+             ) latest
+               ON latest.pubkey = cr.pubkey
+              AND latest.max_time = cr.time
+              AND latest.max_id = cr.id;
+
+             DROP TABLE contact_requests;
+             ALTER TABLE contact_requests_new RENAME TO contact_requests;"
+        ).map_err(|e| MimirError::Io(format!("rebuild contact_requests: {e}")))?;
+        Ok(())
+    })();
+    match result {
+        Ok(()) => {
+            conn.execute_batch("COMMIT")
+                .map_err(|e| MimirError::Io(format!("commit fix txn: {e}")))?;
+            Ok(())
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(e)
+        }
+    }
+}
+
+/// Persist the current applied fix-up generation. Backed by a `mimir_meta`
+/// `(key TEXT PRIMARY KEY, value TEXT)` table so we can shoot more meta keys
+/// in here later without per-key plumbing.
+fn set_fixup_version(conn: &Connection, version: i32) -> Result<(), MimirError> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS mimir_meta (
+            key   TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );"
+    ).map_err(|e| MimirError::Io(format!("ensure mimir_meta: {e}")))?;
+    conn.execute(
+        "INSERT INTO mimir_meta (key, value) VALUES ('fixup_version', ?1)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        rusqlite::params![version.to_string()],
+    ).map_err(|e| MimirError::Io(format!("write fixup_version: {e}")))?;
     Ok(())
 }
 

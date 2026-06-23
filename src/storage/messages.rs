@@ -3,6 +3,21 @@
 use crate::MimirError;
 use super::{MimirStorage, StoredMessage};
 
+/// Mimir message-type constants. Mirrors the Kotlin / Android values.
+const MSG_TYPE_CALL: i32 = 2;
+
+/// Compute the initial `read` flag for a freshly-stored message:
+///   - outgoing rows are immediately `read` (no badge against ourselves);
+///   - incoming **call** rows are auto-`read` so missed-call entries don't
+///     pile up in the unread count even for users who never open the chat;
+///   - everything else stays unread until the user opens the chat or
+///     `mark_all_read` runs.
+fn initial_read_flag(incoming: bool, msg_type: i32) -> i32 {
+    if !incoming { return 1; }
+    if msg_type == MSG_TYPE_CALL { return 1; }
+    0
+}
+
 impl MimirStorage {
     /// Generate a message GUID using a simple hash of time + data.
     /// Matches Kotlin's XXHash64 approach conceptually — uses FNV-like mixing.
@@ -26,11 +41,12 @@ impl MimirStorage {
         msg_type: i32, data: Vec<u8>,
     ) -> Result<i64, MimirError> {
         let contact_id = self.add_contact(contact_pubkey, String::new())?;
+        let read = initial_read_flag(incoming, msg_type);
         let conn = self.db();
         conn.execute(
             "INSERT INTO messages (contact_id, guid, reply_to, incoming, delivered, read, send_time, edit_time, msg_type, data)
-             VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, ?8, ?9)",
-            rusqlite::params![contact_id, guid, reply_to, incoming as i32, delivered as i32, send_time, edit_time, msg_type, data],
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            rusqlite::params![contact_id, guid, reply_to, incoming as i32, delivered as i32, read, send_time, edit_time, msg_type, data],
         ).map_err(|e| MimirError::Io(format!("add_message: {e}")))?;
         Ok(conn.last_insert_rowid())
     }
@@ -45,11 +61,12 @@ impl MimirStorage {
         incoming: bool, delivered: bool, send_time: i64, edit_time: i64,
         msg_type: i32, data: Vec<u8>,
     ) -> Result<i64, MimirError> {
+        let read = initial_read_flag(incoming, msg_type);
         let conn = self.db();
         conn.execute(
             "INSERT INTO messages (contact_id, guid, reply_to, incoming, delivered, read, send_time, edit_time, msg_type, data)
-             VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, ?8, ?9)",
-            rusqlite::params![contact_id, guid, reply_to, incoming as i32, delivered as i32, send_time, edit_time, msg_type, data],
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            rusqlite::params![contact_id, guid, reply_to, incoming as i32, delivered as i32, read, send_time, edit_time, msg_type, data],
         ).map_err(|e| MimirError::Io(format!("add_local_message: {e}")))?;
         Ok(conn.last_insert_rowid())
     }

@@ -3,6 +3,16 @@
 use crate::MimirError;
 use super::MimirStorage;
 
+/// Mediator pubkey used by every group_chats row written by Android
+/// SqlStorage versions 8..=19. The Kotlin v19→v20 migration rewrote it
+/// to `NEW_MEDIATOR_PUBKEY`, but users who haven't opened the app since
+/// before that release have a `data.db` still pinned at the old pubkey
+/// — and the new code never dials this mediator, so the chats would be
+/// silently unreachable. We re-run the rewrite here so the migrated DB
+/// is consistent regardless of which old `data.db` version we read.
+const OLD_MEDIATOR_PUBKEY_HEX: &str = "42a0b0da2d8b2fd9d8242c3ab3d316ebd4d3adedeeacf4b77d741d23fc9c6902";
+const NEW_MEDIATOR_PUBKEY_HEX: &str = "000096390fde19f30d3ba042d77f5f5ce0e6c23bd62ff0afc2e6c29a6fe96b33";
+
 impl MimirStorage {
     /// Migrate data from an old Android `data.db` into this storage.
     ///
@@ -183,7 +193,13 @@ impl MimirStorage {
 
         // ── Dynamic tables per group chat ────────────────────────────────────
         for chat_id in &chat_ids {
-            // Members
+            // Members. Old `pubkey` is BLOB; the new `group_members.pubkey`
+            // is also BLOB now (was TEXT in the broken first release — see
+            // schema::fix_group_members_pubkey_to_blob). Read as Vec<u8> and
+            // bind raw bytes so identity is preserved through the migration.
+            // Drop rows whose pubkey didn't survive the read so they don't
+            // collide on the UNIQUE(chat_id, pubkey) and silently swap one
+            // member for another.
             let members_table = format!("members_{chat_id}");
             let query = format!(
                 "SELECT id, pubkey, nickname, info, avatar, permissions, joined_at, updated, banned, online, gone, last_seen FROM \"{members_table}\""
@@ -191,6 +207,10 @@ impl MimirStorage {
             if let Ok(mut stmt) = old.prepare(&query) {
                 let mut rows = stmt.query([]).map_err(|e| MimirError::Io(e.to_string()))?;
                 while let Some(row) = rows.next().map_err(|e| MimirError::Io(e.to_string()))? {
+                    let pubkey: Vec<u8> = row.get::<_, Vec<u8>>(1).unwrap_or_default();
+                    if pubkey.is_empty() {
+                        continue;
+                    }
                     conn.execute(
                         "INSERT OR REPLACE INTO group_members
                          (id, chat_id, pubkey, nickname, info, avatar, permissions, joined_at, updated_at, banned, online, gone, last_seen)
@@ -198,7 +218,7 @@ impl MimirStorage {
                         rusqlite::params![
                             row.get::<_, i64>(0).unwrap_or(0),
                             chat_id,
-                            row.get::<_, String>(1).unwrap_or_default(),
+                            pubkey,
                             row.get::<_, String>(2).unwrap_or_default(),
                             row.get::<_, String>(3).unwrap_or_default(),
                             row.get::<_, String>(4).unwrap_or_default(),
@@ -247,19 +267,41 @@ impl MimirStorage {
         }
 
         // ── Group invites ────────────────────────────────────────────────────
+        // The new schema added `mediator_pubkey` (the mediator the invite
+        // was issued through) so the accept path knows where to dial. The
+        // old DB doesn't have this column on `group_invites`, but we can
+        // recover it from the matching `group_chats` row we just imported.
+        // For invites whose chat_id has no group_chats row (orphaned —
+        // user got an invite before joining), we fall back to the new
+        // default mediator. After this migration the v19→20 mediator
+        // rewrite above has already normalized the value so it's always
+        // a current pubkey.
         {
+            let new_pk = hex::decode(NEW_MEDIATOR_PUBKEY_HEX).unwrap_or_default();
             let mut stmt = old.prepare(
                 "SELECT id, chat_id, from_pubkey, timestamp, chat_name, chat_description, chat_avatar, encrypted_data, status
                  FROM group_invites"
             ).map_err(|e| MimirError::Io(format!("read invites: {e}")))?;
             let mut rows = stmt.query([]).map_err(|e| MimirError::Io(e.to_string()))?;
             while let Some(row) = rows.next().map_err(|e| MimirError::Io(e.to_string()))? {
+                let chat_id = row.get::<_, i64>(1).unwrap_or(0);
+                // Resolve the mediator from the (now-migrated) group_chats
+                // row. Joining inside the migration transaction is safe
+                // because the chat rows landed in an earlier step of this
+                // same `do_migrate` call.
+                let mediator_pubkey: Vec<u8> = conn.query_row(
+                    "SELECT mediator_pubkey FROM group_chats WHERE chat_id = ?1",
+                    [chat_id],
+                    |r| r.get::<_, Vec<u8>>(0),
+                ).unwrap_or_else(|_| new_pk.clone());
+
                 conn.execute(
-                    "INSERT OR REPLACE INTO group_invites (id, chat_id, from_pubkey, timestamp, chat_name, chat_description, chat_avatar, encrypted_data, status)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    "INSERT OR REPLACE INTO group_invites
+                     (id, chat_id, from_pubkey, timestamp, chat_name, chat_description, chat_avatar, encrypted_data, status, mediator_pubkey)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                     rusqlite::params![
                         row.get::<_, i64>(0).unwrap_or(0),
-                        row.get::<_, i64>(1).unwrap_or(0),
+                        chat_id,
                         row.get::<_, Vec<u8>>(2).unwrap_or_default(),
                         row.get::<_, i64>(3).unwrap_or(0),
                         row.get::<_, String>(4).unwrap_or_default(),
@@ -267,6 +309,7 @@ impl MimirStorage {
                         row.get::<_, String>(6).unwrap_or_default(),
                         row.get::<_, Vec<u8>>(7).unwrap_or_default(),
                         row.get::<_, i32>(8).unwrap_or(0),
+                        mediator_pubkey,
                     ],
                 ).ok();
             }
@@ -293,6 +336,24 @@ impl MimirStorage {
                     ],
                 ).ok();
             }
+        }
+
+        // ── Mediator pubkey rewrite (Android SqlStorage v19→v20) ────────────
+        // Old releases stored a different mediator pubkey; rewrite to the
+        // current one so migrated chats actually point at a mediator we
+        // dial. The original Kotlin migration also stripped the old
+        // mediator's stub member rows — replicate that here too.
+        if version < 20 {
+            let old_pk = hex::decode(OLD_MEDIATOR_PUBKEY_HEX).unwrap_or_default();
+            let new_pk = hex::decode(NEW_MEDIATOR_PUBKEY_HEX).unwrap_or_default();
+            conn.execute(
+                "UPDATE group_chats SET mediator_pubkey = ?1 WHERE mediator_pubkey = ?2",
+                rusqlite::params![&new_pk, &old_pk],
+            ).map_err(|e| MimirError::Io(format!("rewrite mediator pubkey: {e}")))?;
+            conn.execute(
+                "DELETE FROM group_members WHERE pubkey = ?1",
+                rusqlite::params![&old_pk],
+            ).map_err(|e| MimirError::Io(format!("strip old mediator member rows: {e}")))?;
         }
 
         // ── Drafts (version >= 13) ───────────────────────────────────────────

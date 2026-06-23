@@ -77,25 +77,63 @@ impl MimirStorage {
 
     // ── Contact requests ─────────────────────────────────────────────────────
 
+    /// Insert or update a pending contact request from `pubkey`.
+    ///
+    /// Dedupes by pubkey: if a request from the same peer is already
+    /// pending, this OVERWRITES the existing row with the new payload
+    /// rather than piling up duplicates. The auto-retry behaviour on the
+    /// network side means the same request can arrive several times — the
+    /// UI should show one entry, with the most recent message/profile.
+    ///
+    /// Returns the row id (existing or new).
     pub fn add_contact_request(
         &self, pubkey: Vec<u8>, message: String, nickname: String,
         info: String, avatar_bytes: Option<Vec<u8>>,
     ) -> Result<i64, MimirError> {
-        let avatar_path = match avatar_bytes {
+        let new_avatar_path = match avatar_bytes {
             Some(data) if !data.is_empty() => {
                 let filename = format!("{}.avatar", hex::encode(&pubkey));
-                self.save_avatar("request_avatars", &filename, &data)?
+                Some(self.save_avatar("request_avatars", &filename, &data)?)
             }
-            _ => String::new(),
+            _ => None,
         };
         let now = now_ms();
         let conn = self.db();
-        conn.execute(
-            "INSERT INTO contact_requests (pubkey, message, nickname, info, avatar, time)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            rusqlite::params![pubkey, message, nickname, info, avatar_path, now],
-        ).map_err(|e| MimirError::Io(format!("add_contact_request: {e}")))?;
-        Ok(conn.last_insert_rowid())
+
+        // Look up existing row by pubkey.
+        let existing: Option<(i64, String)> = conn.query_row(
+            "SELECT id, avatar FROM contact_requests WHERE pubkey = ?1",
+            [&pubkey],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).ok();
+
+        if let Some((id, old_avatar_path)) = existing {
+            // Decide which avatar path the row should end up with:
+            //   - new bytes provided → save_avatar already wrote them,
+            //     keep the new path. Old file (if different) gets unlinked.
+            //   - no new bytes → keep whatever the old row had.
+            let final_avatar = new_avatar_path.unwrap_or(old_avatar_path.clone());
+            if final_avatar != old_avatar_path && !old_avatar_path.is_empty() {
+                let resolved = self.resolve_avatar_path(&old_avatar_path);
+                if resolved.exists() {
+                    let _ = std::fs::remove_file(&resolved);
+                }
+            }
+            conn.execute(
+                "UPDATE contact_requests
+                 SET message = ?1, nickname = ?2, info = ?3, avatar = ?4, time = ?5
+                 WHERE id = ?6",
+                rusqlite::params![message, nickname, info, final_avatar, now, id],
+            ).map_err(|e| MimirError::Io(format!("update_contact_request: {e}")))?;
+            Ok(id)
+        } else {
+            conn.execute(
+                "INSERT INTO contact_requests (pubkey, message, nickname, info, avatar, time)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                rusqlite::params![pubkey, message, nickname, info, new_avatar_path.unwrap_or_default(), now],
+            ).map_err(|e| MimirError::Io(format!("add_contact_request: {e}")))?;
+            Ok(conn.last_insert_rowid())
+        }
     }
 
     pub fn get_contact_requests(&self) -> Vec<StoredContactRequest> {

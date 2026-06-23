@@ -54,10 +54,17 @@ impl MimirStorage {
         // so existing databases pick up newly-introduced tables (e.g. blocked_contacts).
         schema::create_schema(&conn)?;
 
-        Ok(Self {
+        let storage = Self {
             conn: Mutex::new(conn),
             data_dir: dir,
-        })
+        };
+
+        // Filesystem-side fix-ups that need both a DB connection AND
+        // data_dir. Each one is idempotent (probes its own input) so
+        // re-running is safe.
+        storage.fix_group_avatars_layout()?;
+
+        Ok(storage)
     }
 
     /// Checkpoint the WAL so every committed write lives in `mimir.db` on disk.

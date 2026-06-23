@@ -12,6 +12,11 @@ pub struct AppConfig {
     pub ygg_peers: Vec<String>,
     /// Tracker addresses (`"<hex32_pubkey>:<port>"`).
     pub trackers: Vec<String>,
+    /// Mediator pubkeys to connect to unconditionally on start, in addition to
+    /// any mediators already referenced by existing group chats. Ensures the
+    /// app is reachable via a known mediator even when the user has no chats
+    /// yet (first launch, or after leaving all groups).
+    pub default_mediators: Vec<Vec<u8>>,
     /// Port for P2P connections.
     pub peer_port: u16,
     /// Port for mediator server connections.
@@ -55,9 +60,10 @@ pub fn default_config() -> AppConfig {
     AppConfig {
         ygg_peers: default_ygg_peers(),
         trackers: vec![],
-        peer_port: 5050,
-        mediator_port: 5051,
-        files_port: 5052,
+        default_mediators: vec![],
+        peer_port: 42,
+        mediator_port: 42,
+        files_port: 80,
         auto_download_contacts: 5 * 1024 * 1024, // 5 MB
         auto_download_others: 0,
         auto_download_groups: 5 * 1024 * 1024, // 5 MB
@@ -81,9 +87,12 @@ pub fn load_config(data_dir: String) -> AppConfig {
 /// Save config to `<data_dir>/config.json`.
 pub fn save_config(data_dir: String, config: AppConfig) -> Result<(), MimirError> {
     let path = Path::new(&data_dir).join("config.json");
+    let default_mediators_hex: Vec<String> = config.default_mediators
+        .iter().map(hex::encode).collect();
     let json = serde_json::json!({
         "ygg_peers": config.ygg_peers,
         "trackers": config.trackers,
+        "default_mediators": default_mediators_hex,
         "peer_port": config.peer_port,
         "mediator_port": config.mediator_port,
         "files_port": config.files_port,
@@ -109,6 +118,12 @@ fn parse_config(v: &serde_json::Value) -> AppConfig {
         trackers: v["trackers"].as_array()
             .map(|a| a.iter().filter_map(|s| s.as_str().map(String::from)).collect())
             .unwrap_or(def.trackers),
+        default_mediators: v["default_mediators"].as_array()
+            .map(|a| a.iter()
+                .filter_map(|s| s.as_str())
+                .filter_map(|s| hex::decode(s).ok())
+                .collect())
+            .unwrap_or(def.default_mediators),
         peer_port: v["peer_port"].as_u64().unwrap_or(def.peer_port as u64) as u16,
         mediator_port: v["mediator_port"].as_u64().unwrap_or(def.mediator_port as u64) as u16,
         files_port: v["files_port"].as_u64().unwrap_or(def.files_port as u64) as u16,

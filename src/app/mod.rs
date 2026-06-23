@@ -2,6 +2,7 @@
 
 pub mod inner;
 pub mod member_info;
+pub(crate) mod call_handler;
 pub(crate) mod info_provider;
 pub(crate) mod peer_handler;
 pub(crate) mod mediator_handler;
@@ -68,8 +69,10 @@ impl MimirApp {
             peer_node: OnceLock::new(),
             mediator_node: OnceLock::new(),
             files_node: OnceLock::new(),
+            call_client: OnceLock::new(),
             subscribed_chats: Mutex::new(HashSet::new()),
             my_pubkey: pubkey.clone(),
+            accept_only_from_contacts: std::sync::atomic::AtomicBool::new(false),
         });
 
         info!("MimirApp opened (storage only), pubkey={}", hex::encode(&pubkey[..4]));
@@ -140,11 +143,16 @@ impl MimirApp {
         // Announce to trackers.
         peer_arc.announce_to_trackers();
 
-        // Connect to known mediators in background.
+        // Connect to known + default mediators in background.  Default mediators
+        // from config are always dialed so the app stays reachable even when the
+        // user has no group chats yet (first launch, or after leaving all groups).
         let inner2 = self.inner.clone();
         std::thread::spawn(move || {
-            let mediators = inner2.storage.get_known_mediators();
-            for mpk in mediators {
+            let mut seen: HashSet<Vec<u8>> = HashSet::new();
+            let known = inner2.storage.get_known_mediators();
+            let defaults = inner2.config().default_mediators.clone();
+            for mpk in known.into_iter().chain(defaults.into_iter()) {
+                if !seen.insert(mpk.clone()) { continue; }
                 if let Some(m) = inner2.mediator() {
                     let _ = m.connect_to_mediator(mpk);
                 }
@@ -227,10 +235,15 @@ impl MimirApp {
         send_time: i64, msg_type: i32, data: Vec<u8>,
     ) -> Result<(), MimirError> {
         // Store outgoing message.
-        self.inner.storage.add_message(
+        let local_id = self.inner.storage.add_message(
             pubkey.clone(), guid, reply_to, false, false,
             send_time, 0, msg_type, data.clone(),
         )?;
+        // Notify listener so the UI can render the row immediately, mirroring
+        // send_contact_message. Without this, callers using send_message see
+        // their own outgoing messages disappear from the UI until refresh.
+        let contact_id = self.inner.storage.get_contact_id(pubkey.clone());
+        self.inner.listener().on_outgoing_message_stored(false, contact_id, local_id);
         // Send via PeerNode.
         if let Some(peer) = self.inner.peer() {
             peer.send_message(pubkey, guid, reply_to, send_time, 0, msg_type, data)?;
@@ -356,14 +369,92 @@ impl MimirApp {
         Ok(())
     }
 
+    // ── Group calls ──────────────────────────────────────────────────────────
+
+    /// Create a new call session on `call_mediator_pubkey` and join it as the
+    /// initiator. Returns the server-assigned session_id and the freshly-
+    /// generated session key (caller embeds both in a `mimir://gc/...` link).
+    ///
+    /// `mode`: 0 = SFU (end-to-end encrypted, server only forwards),
+    ///         1 = MCU (server decodes + mixes; not supported by v1 servers).
+    pub fn create_group_call(
+        &self,
+        call_mediator_pubkey: Vec<u8>,
+        mode: u8,
+        display_name: String,
+        audio_config: Vec<u8>,
+    ) -> Result<crate::types::GroupCallSession, MimirError> {
+        let client = self.ensure_call_client()?;
+        let mpk: [u8; 32] = call_mediator_pubkey.as_slice().try_into()
+            .map_err(|_| MimirError::Protocol("call mediator pubkey must be 32 bytes".into()))?;
+        let (sid, skey) = client.create_and_join(mpk, mode, display_name, audio_config)?;
+        Ok(crate::types::GroupCallSession {
+            session_id: sid.to_vec(),
+            session_key: skey.to_vec(),
+        })
+    }
+
+    /// Join an existing call session using the values parsed out of a
+    /// `mimir://gc/...` invite link.
+    pub fn join_group_call(
+        &self,
+        call_mediator_pubkey: Vec<u8>,
+        session_id: Vec<u8>,
+        session_key: Vec<u8>,
+        display_name: String,
+        audio_config: Vec<u8>,
+    ) -> Result<(), MimirError> {
+        let client = self.ensure_call_client()?;
+        let mpk: [u8; 32] = call_mediator_pubkey.as_slice().try_into()
+            .map_err(|_| MimirError::Protocol("call mediator pubkey must be 32 bytes".into()))?;
+        let sid: [u8; 16] = session_id.as_slice().try_into()
+            .map_err(|_| MimirError::Protocol("session_id must be 16 bytes".into()))?;
+        let skey: [u8; 32] = session_key.as_slice().try_into()
+            .map_err(|_| MimirError::Protocol("session_key must be 32 bytes".into()))?;
+        client.join(mpk, sid, skey, display_name, audio_config)
+    }
+
+    /// Encrypt and send one AAC frame to the current call session. No-op if
+    /// no call is active.
+    pub fn send_group_call_audio(&self, aac_frame: Vec<u8>) -> Result<(), MimirError> {
+        if let Some(client) = self.inner.call() {
+            client.send_audio(aac_frame)?;
+        }
+        Ok(())
+    }
+
+    /// Leave the current call session. No-op if none is active.
+    pub fn leave_group_call(&self) {
+        if let Some(client) = self.inner.call() {
+            client.leave();
+        }
+    }
+
+    /// Lazily builds the `CallClient` on first use — no network resources
+    /// are held while the user isn't in a call.
+    fn ensure_call_client(&self) -> Result<&crate::call::CallClient, MimirError> {
+        if let Some(c) = self.inner.call_client.get() {
+            return Ok(c);
+        }
+        let peer = self.inner.peer()
+            .cloned()
+            .ok_or_else(|| MimirError::Connection("networking not started".into()))?;
+        let listener: Arc<dyn crate::call::CallEventListener> = Arc::new(
+            call_handler::InternalCallHandler { inner: self.inner.clone() }
+        );
+        let client = crate::call::CallClient::new(peer, listener);
+        let _ = self.inner.call_client.set(client);
+        Ok(self.inner.call_client.get().expect("just set"))
+    }
+
     // ── Groups ───────────────────────────────────────────────────────────────
 
     pub fn create_group(&self, name: String, description: String, avatar: Option<Vec<u8>>) -> Result<i64, MimirError> {
         let mediator = self.inner.mediator().ok_or(MimirError::Connection("no mediator".into()))?;
-        // Use first known mediator, or first from config.
-        let mediators = self.inner.storage.get_known_mediators();
-        let mediator_pk = mediators.first()
-            .cloned()
+        // Use first known mediator, falling back to the first default mediator
+        // from config so brand-new users (no chats yet) can still create a group.
+        let mediator_pk = self.inner.storage.get_known_mediators().into_iter().next()
+            .or_else(|| self.inner.config().default_mediators.first().cloned())
             .ok_or(MimirError::Connection("no mediators configured".into()))?;
 
         let shared_key = crypto::generate_shared_key();
@@ -398,7 +489,7 @@ impl MimirApp {
 
         // Store locally first.
         let local_id = self.inner.storage.add_group_message(
-            chat_id, 0, guid, self.inner.my_pubkey.clone(),
+            chat_id, 0, guid, self.inner.my_pubkey.clone(), &self.inner.my_pubkey,
             send_time, msg_type, false, data, reply_to, false,
         )?;
 
@@ -463,8 +554,8 @@ impl MimirApp {
         // legacy invites that pre-date the stored column.
         let chat_id = invite.chat_id;
         let mediator_pk = if invite.mediator_pubkey.is_empty() {
-            self.inner.storage.get_known_mediators()
-                .into_iter().next()
+            self.inner.storage.get_known_mediators().into_iter().next()
+                .or_else(|| self.inner.config().default_mediators.first().cloned())
                 .unwrap_or_default()
         } else {
             invite.mediator_pubkey.clone()
@@ -506,7 +597,8 @@ impl MimirApp {
             let mut subs = self.inner.subscribed_chats.lock().unwrap();
             subs.remove(&chat_id);
         }
-        self.inner.storage.delete_group_chat(chat_id)?;
+        let attachments = self.inner.storage.delete_group_chat(chat_id)?;
+        remove_attachment_files(&self.inner.attachments_dir(), &attachments);
         self.inner.listener().on_group_chat_status(chat_id, "LEFT".into());
         result?;
         Ok(())
@@ -522,7 +614,8 @@ impl MimirApp {
             let mut subs = self.inner.subscribed_chats.lock().unwrap();
             subs.remove(&chat_id);
         }
-        self.inner.storage.delete_group_chat(chat_id)?;
+        let attachments = self.inner.storage.delete_group_chat(chat_id)?;
+        remove_attachment_files(&self.inner.attachments_dir(), &attachments);
         Ok(())
     }
 
@@ -630,7 +723,22 @@ impl MimirApp {
     }
 
     pub fn remove_contact(&self, id: i64) -> Result<(), MimirError> {
-        self.inner.storage.remove_contact(id)
+        let removed = self.inner.storage.remove_contact(id)?;
+        // Storage already deleted the avatar file (it has the resolver);
+        // the attachments live outside data_dir, so we unlink them here
+        // using the configured attachments_dir.
+        remove_attachment_files(&self.inner.attachments_dir(), &removed.attachments);
+        Ok(())
+    }
+
+    /// Toggle the "accept messages from contacts only" policy. When `true`,
+    /// `get_contact_flags` returns -1 for strangers (no contact row, not
+    /// blocked) instead of 0, so the network layer drops their contact
+    /// requests, info requests, calls, and messages. Default is `false`.
+    /// Safe to call before or after `start()`.
+    pub fn set_accept_only_from_contacts(&self, only_contacts: bool) {
+        self.inner.accept_only_from_contacts
+            .store(only_contacts, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn is_contact_muted(&self, id: i64) -> bool {
@@ -714,7 +822,9 @@ impl MimirApp {
     }
 
     pub fn delete_group_chat(&self, chat_id: i64) -> Result<(), MimirError> {
-        self.inner.storage.delete_group_chat(chat_id)
+        let attachments = self.inner.storage.delete_group_chat(chat_id)?;
+        remove_attachment_files(&self.inner.attachments_dir(), &attachments);
+        Ok(())
     }
 
     // ── Drafts ───────────────────────────────────────────────────────────────
@@ -865,8 +975,30 @@ impl MimirApp {
     }
 
     // Group messages
+    /// Self-send variant: store a message under a literal `contact_id`
+    /// (e.g. the `-100` Saved Messages sentinel) without materializing a
+    /// `contacts` row. Use this for self-sends so the user's own pubkey
+    /// doesn't appear as a separate "Unknown" contact in the contacts list.
+    /// All other parameters mirror `add_message`.
+    pub fn add_local_message(
+        &self, contact_id: i64, guid: i64, reply_to: i64,
+        incoming: bool, delivered: bool, send_time: i64, edit_time: i64,
+        msg_type: i32, data: Vec<u8>,
+    ) -> Result<i64, MimirError> {
+        self.inner.storage.add_local_message(
+            contact_id, guid, reply_to, incoming, delivered,
+            send_time, edit_time, msg_type, data,
+        )
+    }
+
     pub fn add_group_message(&self, chat_id: i64, server_msg_id: i64, guid: i64, author_pubkey: Vec<u8>, send_time: i64, msg_type: i32, system: bool, data: Vec<u8>, reply_to: i64, from_sync: bool) -> Result<i64, MimirError> {
-        self.inner.storage.add_group_message(chat_id, server_msg_id, guid, author_pubkey, send_time, msg_type, system, data, reply_to, from_sync)
+        // FFI wrapper: caller doesn't pass `my_pubkey` (we own it). Fill
+        // from the inner so the storage helper can derive `incoming`
+        // correctly without trusting heuristics.
+        self.inner.storage.add_group_message(
+            chat_id, server_msg_id, guid, author_pubkey, &self.inner.my_pubkey,
+            send_time, msg_type, system, data, reply_to, from_sync,
+        )
     }
     pub fn check_group_message_exists(&self, chat_id: i64, guid: i64) -> bool {
         self.inner.storage.check_group_message_exists(chat_id, guid)
@@ -1017,6 +1149,32 @@ impl MimirApp {
 /// 2. **Once the accepts-both build is widely deployed:** flip the sender to
 ///    hex (matching `server`/`hash` and every other 32-byte blob in the protocol).
 /// 3. **Eventually:** drop the base64 branch.
+/// Best-effort: unlink the listed attachment storage files from
+/// `attachments_dir`. Used by `delete_group_chat` (and friends) to clean up
+/// after the storage layer drops the rows. Errors are logged but ignored —
+/// the DB deletion already succeeded and we don't want to roll that back
+/// over a stray missing file.
+fn remove_attachment_files(attachments_dir: &str, names: &[String]) {
+    if names.is_empty() { return; }
+    let dir = std::path::Path::new(attachments_dir);
+    for name in names {
+        // Defensive: refuse anything that looks like a path component.
+        // Storage names produced by stage_attachment are random alphanum +
+        // a short extension, so a `/` or `\\` would mean someone fed us a
+        // hand-crafted blob.
+        if name.contains('/') || name.contains('\\') || name == "." || name == ".." {
+            eprintln!("remove_attachment_files: refusing suspicious name {name}");
+            continue;
+        }
+        let path = dir.join(name);
+        if path.exists() {
+            if let Err(e) = std::fs::remove_file(&path) {
+                eprintln!("remove_attachment_files: {path:?}: {e}");
+            }
+        }
+    }
+}
+
 fn decode_file_key(s: &str) -> Result<Vec<u8>, MimirError> {
     // Hex-encoded 32-byte key: 64 chars, all [0-9a-fA-F].
     if s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()) {

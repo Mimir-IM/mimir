@@ -229,7 +229,7 @@ fn process_synced_message(
 
     let validated = messages::validate_message_data(payload.data, payload.msg_type);
     let _ = inner.storage.add_group_message(
-        chat_id, msg.message_id, payload.guid, msg.author,
+        chat_id, msg.message_id, payload.guid, msg.author, &inner.my_pubkey,
         payload.send_time, payload.msg_type, false,
         validated, payload.reply_to, true,
     );
@@ -263,7 +263,7 @@ fn handle_synced_system_msg(inner: &AppInner, chat_id: i64, msg: &crate::types::
         }
     }
     let _ = inner.storage.add_group_message(
-        chat_id, msg.message_id, msg.guid, msg.author.clone(),
+        chat_id, msg.message_id, msg.guid, msg.author.clone(), &inner.my_pubkey,
         msg.timestamp, 1000, true, msg.data.clone(), 0, true,
     );
 }

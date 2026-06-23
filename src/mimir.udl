@@ -120,6 +120,24 @@ dictionary MemberInfoData {
     i64    timestamp;
 };
 
+/// One participant in a group call, as delivered by
+/// on_group_call_participants. `audio_config` is the AAC AudioSpecificConfig
+/// bytes (may be empty if the participant hasn't sent one yet).
+dictionary GroupCallParticipant {
+    bytes  pubkey;
+    string display_name;
+    bytes  audio_config;
+    i64    joined_at;
+};
+
+/// Return of create_group_call. `session_id` is 16 raw bytes, `session_key`
+/// is 32 raw bytes; both go into the mimir://gc/ invite link (session_id
+/// in the path as base32; session_key in the URL fragment as base64url).
+dictionary GroupCallSession {
+    bytes session_id;
+    bytes session_key;
+};
+
 /// Network interface info from Android ConnectivityManager.
 /// Used for multicast peer discovery on platforms where getifaddrs() is restricted.
 dictionary AndroidNetworkInterface {
@@ -161,6 +179,7 @@ dictionary AttachmentSpec {
 dictionary AppConfig {
     sequence<string> ygg_peers;
     sequence<string> trackers;
+    sequence<bytes> default_mediators;
     u16  peer_port;
     u16  mediator_port;
     u16  files_port;
@@ -258,7 +277,7 @@ dictionary StoredGroupMessage {
 dictionary StoredMember {
     i64     id;
     i64     chat_id;
-    string  pubkey;
+    bytes   pubkey;
     string  nickname;
     string  info;
     string  avatar;
@@ -359,9 +378,29 @@ callback interface AppEventListener {
     void on_group_invite_received(i64 invite_id, i64 chat_id, bytes from_pubkey);
     void on_group_members_changed(i64 chat_id);
     void on_group_member_online(i64 chat_id, bytes pubkey, boolean online);
+    /// Mutual authentication with a mediator succeeded. Fires regardless of
+    /// whether we have any group chats on that mediator.
+    void on_mediator_authenticated(bytes mediator_pubkey);
+    /// Connection to a mediator dropped (any reason).
+    void on_mediator_disconnected(bytes mediator_pubkey);
     void on_incoming_call(bytes pubkey);
     void on_call_status_changed(CallStatus status, bytes? pubkey);
     void on_call_packet(bytes pubkey, bytes data);
+    /// Our CALL_JOIN was accepted by the call-mediator.
+    void on_group_call_joined(bytes session_id);
+    /// Full participant roster for the active call. Fires right after we join
+    /// and again on any subsequent server-pushed roster refresh.
+    void on_group_call_participants(bytes session_id, sequence<GroupCallParticipant> participants);
+    /// Single participant joined/left event. `event` is 1 = joined, 2 = left.
+    void on_group_call_participant_event(bytes session_id, u8 event, bytes pubkey, string display_name);
+    /// Decrypted AAC audio frame from another participant. `seq` is the
+    /// sender's monotonic sequence number (use for reorder / dedup on the
+    /// jitter buffer).
+    void on_group_call_audio(bytes session_id, bytes from_pubkey, u32 seq, bytes aac_frame);
+    /// Server-reported protocol error (e.g. unknown session, session full).
+    void on_group_call_error(u8 code, string message);
+    /// Control connection to the call-mediator dropped.
+    void on_group_call_disconnected();
     void on_file_progress(i64 guid, i64 bytes_done, i64 total_bytes, boolean is_upload);
     void on_file_received(bytes pubkey, i64 guid, string meta_json, string file_path);
     void on_file_downloaded(i64 chat_id, i64 guid, string file_path);
@@ -422,6 +461,13 @@ interface MimirApp {
     [Throws=MimirError] void hangup_call_with(bytes pubkey);
     [Throws=MimirError] void send_call_packet(bytes pubkey, bytes data);
 
+    // Group calls (via call-mediator). Session key is generated locally and
+    // never leaves the client; the invite link carries it out-of-band.
+    [Throws=MimirError] GroupCallSession create_group_call(bytes call_mediator_pubkey, u8 mode, string display_name, bytes audio_config);
+    [Throws=MimirError] void join_group_call(bytes call_mediator_pubkey, bytes session_id, bytes session_key, string display_name, bytes audio_config);
+    [Throws=MimirError] void send_group_call_audio(bytes aac_frame);
+    void leave_group_call();
+
     // Groups (network-side ops)
     [Throws=MimirError] i64 create_group(string name, string description, bytes? avatar);
     [Throws=MimirError] i64 send_group_message(i64 chat_id, i64 guid, i64 reply_to, i64 send_time, i32 msg_type, bytes data);
@@ -461,6 +507,10 @@ interface MimirApp {
     boolean is_contact_blocked(bytes pubkey);
     sequence<bytes> get_blocked_contacts();
 
+    /// Set "accept messages from contacts only" policy. When true,
+    /// strangers are treated as blocked at the gate. Default false.
+    void set_accept_only_from_contacts(boolean only_contacts);
+
     // Peer addresses (storage-backed)
     [Throws=MimirError] void save_peer_address(bytes pubkey, string address, i32 port, i32 client_id, i32 priority, i64 expiration);
     sequence<PeerAddress> get_peer_addresses(bytes pubkey);
@@ -469,6 +519,10 @@ interface MimirApp {
     // Messages — 1-to-1 (storage-backed)
     i64 generate_guid(i64 time, bytes data);
     [Throws=MimirError] i64 add_message(bytes contact_pubkey, i64 guid, i64 reply_to, boolean incoming, boolean delivered, i64 send_time, i64 edit_time, i32 msg_type, bytes data);
+    /// Self-send: store under a literal `contact_id` (use -100 for the
+    /// Saved Messages sentinel) without auto-creating a `contacts` row
+    /// for the author.
+    [Throws=MimirError] i64 add_local_message(i64 contact_id, i64 guid, i64 reply_to, boolean incoming, boolean delivered, i64 send_time, i64 edit_time, i32 msg_type, bytes data);
     StoredMessage? get_message(i64 id);
     StoredMessage? get_message_by_guid(i64 guid);
     sequence<StoredMessage> get_messages(i64 contact_id, i64 before_id, i32 limit);

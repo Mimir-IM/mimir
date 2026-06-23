@@ -79,7 +79,7 @@ pub struct StoredGroupMessage {
 pub struct StoredMember {
     pub id: i64,
     pub chat_id: i64,
-    pub pubkey: String,
+    pub pubkey: Vec<u8>,
     pub nickname: String,
     pub info: String,
     pub avatar: String,

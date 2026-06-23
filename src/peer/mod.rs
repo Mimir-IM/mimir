@@ -41,17 +41,17 @@ fn init_tracing() {
 
         #[cfg(target_os = "android")]
         {
-            tracing_subscriber::registry()
+            let _ = tracing_subscriber::registry()
                 .with(env_filter)
                 .with(tracing_android::layer("Mimir").unwrap())
-                .init();
+                .try_init();
         }
         #[cfg(not(target_os = "android"))]
         {
-            tracing_subscriber::registry()
+            let _ = tracing_subscriber::registry()
                 .with(env_filter)
                 .with(tracing_subscriber::fmt::layer())
-                .init();
+                .try_init();
         }
     });
 }

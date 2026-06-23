@@ -53,6 +53,17 @@ impl InfoProvider for InternalInfoProvider {
     }
 
     fn get_contact_flags(&self, pubkey: Vec<u8>) -> i32 {
-        self.inner.storage.get_contact_flags(pubkey)
+        let raw = self.inner.storage.get_contact_flags(pubkey);
+        // Apply user policy: when "accept messages from contacts only" is
+        // on, treat strangers as blocked so the network layer drops their
+        // contact requests / messages / info / calls uniformly. Blocked
+        // (-1) and accepted contacts (1) pass through unchanged.
+        if raw == 0
+            && self.inner.accept_only_from_contacts.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            -1
+        } else {
+            raw
+        }
     }
 }

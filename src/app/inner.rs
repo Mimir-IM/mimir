@@ -2,6 +2,8 @@
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::AtomicBool;
+use crate::call::CallClient;
 use crate::config::AppConfig;
 use crate::files::FilesNode;
 use crate::mediator::MediatorNode;
@@ -36,10 +38,29 @@ pub trait AppEventListener: Send + Sync {
     fn on_group_members_changed(&self, chat_id: i64);
     fn on_group_member_online(&self, chat_id: i64, pubkey: Vec<u8>, online: bool);
 
+    /// Mutual authentication with a mediator succeeded. Fires *regardless*
+    /// of whether we have any chats to subscribe to on that mediator, so the
+    /// UI can surface "we're talking to the default mediator" even for
+    /// zero-group-chat users.
+    fn on_mediator_authenticated(&self, mediator_pubkey: Vec<u8>);
+    /// Connection to a mediator dropped (any reason — explicit stop, network
+    /// loss, auth failure after initial success). Paired counterpart to
+    /// [`on_mediator_authenticated`]; lets the UI flip the status indicator
+    /// back without waiting on a per-chat `on_group_chat_status`.
+    fn on_mediator_disconnected(&self, mediator_pubkey: Vec<u8>);
+
     // Calls (forwarded through — audio stays in platform code)
     fn on_incoming_call(&self, pubkey: Vec<u8>);
     fn on_call_status_changed(&self, status: crate::types::CallStatus, pubkey: Option<Vec<u8>>);
     fn on_call_packet(&self, pubkey: Vec<u8>, data: Vec<u8>);
+
+    // Group calls (via call-mediator). `session_id` is the raw 16-byte value.
+    fn on_group_call_joined(&self, session_id: Vec<u8>);
+    fn on_group_call_participants(&self, session_id: Vec<u8>, participants: Vec<crate::types::GroupCallParticipant>);
+    fn on_group_call_participant_event(&self, session_id: Vec<u8>, event: u8, pubkey: Vec<u8>, display_name: String);
+    fn on_group_call_audio(&self, session_id: Vec<u8>, from_pubkey: Vec<u8>, seq: u32, aac_frame: Vec<u8>);
+    fn on_group_call_error(&self, code: u8, message: String);
+    fn on_group_call_disconnected(&self);
 
     // Files
     fn on_file_progress(&self, guid: i64, bytes_done: i64, total_bytes: i64, is_upload: bool);
@@ -67,10 +88,18 @@ pub(crate) struct AppInner {
     pub peer_node: OnceLock<Arc<PeerNode>>,
     pub mediator_node: OnceLock<Arc<MediatorNode>>,
     pub files_node: OnceLock<Arc<FilesNode>>,
+    pub call_client: OnceLock<CallClient>,
     /// Tracks which chats we've already subscribed to (prevents duplicate sync).
     pub subscribed_chats: Mutex<HashSet<i64>>,
     /// Our public key (set once at construction).
     pub my_pubkey: Vec<u8>,
+    /// User policy: when `true`, contact requests + messages from anyone
+    /// who isn't in our `contacts` table are rejected at the gate (the
+    /// effective `get_contact_flags` returns -1 for strangers instead of
+    /// 0). Toggled by the Android "Accept messages from: contacts only"
+    /// preference; defaults to `false` (everyone can send a contact
+    /// request). Wrapped in an atomic so the FFI setter is lock-free.
+    pub accept_only_from_contacts: AtomicBool,
 }
 
 impl AppInner {
@@ -84,6 +113,10 @@ impl AppInner {
 
     pub fn files(&self) -> Option<&Arc<FilesNode>> {
         self.files_node.get()
+    }
+
+    pub fn call(&self) -> Option<&CallClient> {
+        self.call_client.get()
     }
 
     /// Access the event listener. Safe to unwrap inside handlers because

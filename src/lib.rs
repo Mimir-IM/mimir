@@ -1,6 +1,7 @@
 uniffi::include_scaffolding!("mimir");
 
 pub mod app;
+pub mod call;
 pub mod callbacks;
 pub mod config;
 pub mod crypto;
@@ -30,4 +31,4 @@ pub use storage::{StoredAccount, StoredContact, PeerAddress, StoredMessage, Stor
 pub use files::FilesNode;
 pub use mediator::MediatorNode;
 pub use peer::PeerNode;
-pub use types::{AndroidNetworkInterface, CallStatus, ContactInfo, FileInfo, GroupMember, GroupMemberInfo, GroupMessage, MemberInfoData, YggPeerInfo};
+pub use types::{AndroidNetworkInterface, CallStatus, ContactInfo, FileInfo, GroupCallParticipant, GroupCallSession, GroupMember, GroupMemberInfo, GroupMessage, MemberInfoData, YggPeerInfo};

@@ -170,11 +170,7 @@ pub async fn run_outbound(conn: Arc<AsyncConn>, contact_key: [u8; 32], ctx: Arc<
         return None;
     }
 
-    let auth_result = tokio::time::timeout(
-        AUTH_TIMEOUT,
-        auth_outbound(&conn, &ctx, &contact_key),
-    )
-        .await;
+    let auth_result = tokio::time::timeout(AUTH_TIMEOUT, auth_outbound(&conn, &ctx, &contact_key)).await;
 
     match auth_result {
         Ok(Ok(())) => {
@@ -580,15 +576,24 @@ async fn handle_incoming(
             write_tx.send(ok)
                 .map_err(|_| MimirError::Io("write channel closed".to_string()))?;
 
-            ctx.event_cb.on_message_received(
-                contact_key.to_vec(),
-                msg.guid,
-                msg.reply_to,
-                msg.send_time,
-                msg.edit_time,
-                msg.msg_type,
-                msg.data,
-            );
+            if msg.msg_type == MSG_TYPE_FILE_RESPONSE {
+                // A small file (below FILE_STREAM_THRESHOLD) the peer delivered
+                // inline over the control stream. The payload is
+                // [metaJsonSize(4 BE)][metaJson][fileBytes]; extract the bytes to
+                // disk and deliver via on_file_received — same as the data-stream
+                // path — instead of storing the raw blob as a bogus message.
+                handle_inline_file_response(ctx, contact_key, &msg);
+            } else {
+                ctx.event_cb.on_message_received(
+                    contact_key.to_vec(),
+                    msg.guid,
+                    msg.reply_to,
+                    msg.send_time,
+                    msg.edit_time,
+                    msg.msg_type,
+                    msg.data,
+                );
+            }
         }
 
         IncomingFrame::Ok(id) => {
@@ -1157,6 +1162,50 @@ async fn serve_file_request(
     }
 
     tracing::info!("Served file {} ({} bytes) to {}", name, file_bytes.len(), hex::encode(&contact_key[..4]));
+}
+
+/// Handle a FILE_RESPONSE delivered inline over the control stream — what the
+/// sender does for files below `FILE_STREAM_THRESHOLD`. The message `data` is
+/// `[metaJsonSize(4 BE)][metaJson][fileBytes]`; write the bytes to a temp file in
+/// the attachments dir (`get_files_dir()`) and deliver via `on_file_received`,
+/// matching the data-stream path. On a malformed payload the response is dropped.
+fn handle_inline_file_response(ctx: &ConnContext, contact_key: &[u8; 32], msg: &P2pMessage) {
+    let data = &msg.data;
+    if data.len() < 4 {
+        tracing::warn!("Inline file response from {}: payload too short ({} bytes)",
+            hex::encode(&contact_key[..4]), data.len());
+        return;
+    }
+    let meta_size = u32::from_be_bytes([data[0], data[1], data[2], data[3]]) as usize;
+    if data.len() < 4 + meta_size {
+        tracing::warn!("Inline file response from {}: meta size {} exceeds payload {}",
+            hex::encode(&contact_key[..4]), meta_size, data.len());
+        return;
+    }
+    let meta_str = String::from_utf8_lossy(&data[4..4 + meta_size]).into_owned();
+    let file_bytes = &data[4 + meta_size..];
+
+    let files_dir = ctx.info_cb.get_files_dir();
+    if let Err(e) = std::fs::create_dir_all(&files_dir) {
+        tracing::warn!("Inline file response: cannot create files dir {}: {}", files_dir, e);
+        return;
+    }
+    let temp_path = format!("{}/.recv_{}.tmp", files_dir, msg.guid);
+    if let Err(e) = std::fs::write(&temp_path, file_bytes) {
+        tracing::warn!("Inline file response: write temp {} failed: {}", temp_path, e);
+        return;
+    }
+
+    ctx.event_cb.on_file_received(
+        contact_key.to_vec(),
+        msg.guid,
+        msg.reply_to,
+        msg.send_time,
+        msg.edit_time,
+        msg.msg_type,
+        meta_str,
+        temp_path,
+    );
 }
 
 // ── Misc helpers ──────────────────────────────────────────────────────────────

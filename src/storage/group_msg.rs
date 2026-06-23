@@ -4,12 +4,19 @@ use crate::MimirError;
 use super::{MimirStorage, StoredGroupMessage, StoredMessage};
 
 impl MimirStorage {
+    /// Insert a group message.
+    ///
+    /// `my_pubkey` is the local account's public key — used to decide
+    /// `incoming`. Determining direction from `server_msg_id` (the previous
+    /// approach) is wrong for multi-device sync, where my OWN messages can
+    /// arrive over the wire with a server-assigned id and would otherwise
+    /// be misclassified as coming from a stranger.
     pub fn add_group_message(
         &self, chat_id: i64, server_msg_id: i64, guid: i64,
-        author_pubkey: Vec<u8>, send_time: i64, msg_type: i32,
+        author_pubkey: Vec<u8>, my_pubkey: &[u8],
+        send_time: i64, msg_type: i32,
         system: bool, data: Vec<u8>, reply_to: i64, from_sync: bool,
     ) -> Result<i64, MimirError> {
-        let author_hex = hex::encode(&author_pubkey);
         let conn = self.db();
 
         // Resolve sender_id from group_members. -1 for system/mediator messages.
@@ -18,23 +25,27 @@ impl MimirStorage {
         } else {
             conn.query_row(
                 "SELECT id FROM group_members WHERE chat_id = ?1 AND pubkey = ?2",
-                rusqlite::params![chat_id, author_hex],
+                rusqlite::params![chat_id, &author_pubkey],
                 |row| row.get(0),
             ).unwrap_or(-1)
         };
 
-        // Outgoing if the author is us (my_pubkey check done by caller via from_sync/delivered).
-        // We detect outgoing by checking if delivered is already set at insert time
-        // when from_sync is false — but that's not reliable. Instead, the caller
-        // must pass the correct delivered flag. For incoming messages from the network,
-        // from_sync controls the initial delivered state.
-        let incoming = from_sync || server_msg_id > 0; // If it has a server ID at insert, it came from network.
-        let delivered = from_sync;
+        // Direction from real identity, not heuristics. System messages are
+        // never "ours" even if the mediator's pubkey were to coincide with
+        // some local key (it can't, but defensive).
+        let incoming = system || author_pubkey.as_slice() != my_pubkey;
+        // delivered = true iff:
+        //   - we authored it AND the server already accepted it (server_msg_id>0),
+        //   - or it arrived from the network (incoming = mediator/peer already has it),
+        //   - or it came from a backlog sync (from_sync).
+        let delivered = if !incoming { server_msg_id > 0 } else { true } || from_sync;
+        // Outgoing rows + system messages are auto-read.
+        let read = if !incoming || system { 1 } else { 0 };
 
         conn.execute(
             "INSERT INTO group_messages (chat_id, msg_id, guid, sender_id, incoming, send_time, msg_type, system, data, delivered, read, reply_to)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, ?11)",
-            rusqlite::params![chat_id, server_msg_id, guid, sender_id, incoming as i32, send_time, msg_type, system as i32, data, delivered as i32, reply_to],
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            rusqlite::params![chat_id, server_msg_id, guid, sender_id, incoming as i32, send_time, msg_type, system as i32, data, delivered as i32, read, reply_to],
         ).map_err(|e| MimirError::Io(format!("add_group_message: {e}")))?;
         let local_id = conn.last_insert_rowid();
 
@@ -133,18 +144,24 @@ impl MimirStorage {
 
     pub fn set_group_message_read(&self, chat_id: i64, id: i64, read: bool) -> Result<(), MimirError> {
         let conn = self.db();
-        // Check if it was previously unread and update unread_count.
-        let was_unread: bool = conn.query_row(
-            "SELECT read FROM group_messages WHERE chat_id = ?1 AND id = ?2",
-            rusqlite::params![chat_id, id], |row| Ok(row.get::<_, i32>(0)? == 0),
-        ).unwrap_or(false);
+        // Only count this row toward `unread_count` if the row would have
+        // incremented the counter on insert: incoming, non-system,
+        // non-reaction. Otherwise marking it read drifts the cached count
+        // down for rows that never contributed to it (system messages and
+        // reactions are tracked separately by the reactions APIs).
+        let was_countable_unread: bool = conn.query_row(
+            "SELECT 1 FROM group_messages
+             WHERE chat_id = ?1 AND id = ?2
+               AND read = 0 AND incoming = 1 AND system = 0 AND msg_type != 10",
+            rusqlite::params![chat_id, id], |_| Ok(()),
+        ).is_ok();
 
         conn.execute(
             "UPDATE group_messages SET read = ?1 WHERE chat_id = ?2 AND id = ?3",
             rusqlite::params![read as i32, chat_id, id],
         ).map_err(|e| MimirError::Io(format!("set_group_read: {e}")))?;
 
-        if read && was_unread {
+        if read && was_countable_unread {
             conn.execute(
                 "UPDATE group_chats SET unread_count = MAX(unread_count - 1, 0) WHERE chat_id = ?1",
                 [chat_id],

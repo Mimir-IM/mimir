@@ -9,9 +9,14 @@ impl MimirStorage {
         avatar_bytes: Option<Vec<u8>>, mediator_pubkey: Vec<u8>,
         owner_pubkey: Vec<u8>, shared_key: Vec<u8>,
     ) -> Result<(), MimirError> {
+        // Both the chat avatar and every member avatar live under
+        // group_avatars/<chat_id>/, so deleting the chat is one rm -rf away.
+        // The reserved name `chat.avatar` can't collide with a member —
+        // member filenames are 64 hex chars + ".avatar".
         let avatar_path = match avatar_bytes {
             Some(data) if !data.is_empty() => {
-                self.save_avatar("group_avatars", &format!("{chat_id}.avatar"), &data)?
+                let sub = format!("group_avatars/{chat_id}");
+                self.save_avatar(&sub, "chat.avatar", &data)?
             }
             _ => String::new(),
         };
@@ -51,15 +56,78 @@ impl MimirStorage {
             .unwrap_or_default()
     }
 
-    pub fn delete_group_chat(&self, chat_id: i64) -> Result<(), MimirError> {
+    /// Delete a group chat completely: drop every related row in a single
+    /// transaction, remove the entire `group_avatars/<chat_id>/` directory
+    /// (chat avatar + every member avatar in one shot), and return the
+    /// attachment filenames the caller should unlink from the attachments
+    /// directory.
+    ///
+    /// Returns the attachment storage names harvested from message rows of
+    /// type 1 (image) or 3 (file). Caller is responsible for removing those
+    /// files because the attachments directory lives outside `data_dir` and
+    /// the storage layer doesn't know its location.
+    pub fn delete_group_chat(&self, chat_id: i64) -> Result<Vec<String>, MimirError> {
+        // Harvest attachment filenames before we drop the rows.
+        let mut attachments: Vec<String> = Vec::new();
+        {
+            let conn = self.db();
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT data FROM group_messages
+                 WHERE chat_id = ?1 AND (msg_type = 1 OR msg_type = 3)"
+            ) {
+                let iter = stmt.query_map([chat_id], |row| row.get::<_, Option<Vec<u8>>>(0));
+                if let Ok(rows) = iter {
+                    for row in rows.flatten() {
+                        if let Some(name) = row.as_deref().and_then(extract_attachment_name) {
+                            attachments.push(name);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Single transaction so a partial delete can't strand orphan rows.
         let conn = self.db();
-        conn.execute("DELETE FROM group_messages WHERE chat_id = ?1", [chat_id])
-            .map_err(|e| MimirError::Io(format!("delete group messages: {e}")))?;
-        conn.execute("DELETE FROM group_members WHERE chat_id = ?1", [chat_id])
-            .map_err(|e| MimirError::Io(format!("delete group members: {e}")))?;
-        conn.execute("DELETE FROM group_chats WHERE chat_id = ?1", [chat_id])
-            .map_err(|e| MimirError::Io(format!("delete group chat: {e}")))?;
-        Ok(())
+        conn.execute_batch("BEGIN TRANSACTION")
+            .map_err(|e| MimirError::Io(format!("begin delete txn: {e}")))?;
+        let txn_result: Result<(), MimirError> = (|| {
+            conn.execute("DELETE FROM group_messages WHERE chat_id = ?1", [chat_id])
+                .map_err(|e| MimirError::Io(format!("delete group messages: {e}")))?;
+            conn.execute("DELETE FROM group_members WHERE chat_id = ?1", [chat_id])
+                .map_err(|e| MimirError::Io(format!("delete group members: {e}")))?;
+            conn.execute("DELETE FROM group_invites WHERE chat_id = ?1", [chat_id])
+                .map_err(|e| MimirError::Io(format!("delete group invites: {e}")))?;
+            conn.execute("DELETE FROM group_chats WHERE chat_id = ?1", [chat_id])
+                .map_err(|e| MimirError::Io(format!("delete group chat: {e}")))?;
+            Ok(())
+        })();
+        match txn_result {
+            Ok(()) => conn.execute_batch("COMMIT")
+                .map_err(|e| MimirError::Io(format!("commit delete txn: {e}")))?,
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                return Err(e);
+            }
+        }
+        drop(conn);
+
+        // Wipe the per-chat avatar directory in one call. New layout puts
+        // chat.avatar AND every member's <pubkey>.avatar under here, so a
+        // single rm -rf cleans both.
+        let avatar_dir = self.resolve_avatar_path(&format!("group_avatars/{chat_id}"));
+        if avatar_dir.exists() {
+            if let Err(e) = std::fs::remove_dir_all(&avatar_dir) {
+                eprintln!("delete_group_chat: failed to remove {avatar_dir:?}: {e}");
+            }
+        }
+        // Also remove the (now-stale) pending invite avatar for this chat,
+        // if any. invite_avatars/<chat_id>.avatar is keyed only by chat id.
+        let invite_avatar = self.resolve_avatar_path(&format!("invite_avatars/{chat_id}.avatar"));
+        if invite_avatar.exists() {
+            let _ = std::fs::remove_file(&invite_avatar);
+        }
+
+        Ok(attachments)
     }
 
     pub fn update_group_chat_name(&self, chat_id: i64, name: String) -> Result<(), MimirError> {
@@ -87,7 +155,8 @@ impl MimirStorage {
                 .map_err(|e| MimirError::Io(format!("clear group avatar: {e}")))?;
             return Ok(None);
         }
-        let path = self.save_avatar("group_avatars", &format!("{chat_id}.avatar"), &avatar_bytes)?;
+        let sub = format!("group_avatars/{chat_id}");
+        let path = self.save_avatar(&sub, "chat.avatar", &avatar_bytes)?;
         let conn = self.db();
         conn.execute(
             "UPDATE group_chats SET avatar = ?1, updated_at = ?2 WHERE chat_id = ?3",
@@ -172,4 +241,99 @@ fn now_ms() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as i64
+}
+
+/// Extract `name` (the on-disk storage filename) from a JSON attachment
+/// metadata blob. Mirrors the same helper in messages.rs / group_msg.rs;
+/// duplicated here so this module stays standalone.
+fn extract_attachment_name(data: &[u8]) -> Option<String> {
+    let s = std::str::from_utf8(data).ok()?;
+    let json: serde_json::Value = serde_json::from_str(s).ok()?;
+    json["name"].as_str().map(|s| s.to_string())
+}
+
+impl MimirStorage {
+    /// Migrate from the broken intermediate avatar layout to the new
+    /// per-chat-directory layout. Runs at every open (idempotent: short-
+    /// circuits when the source files don't exist).
+    ///
+    /// Old layout (intermediate broken release):
+    ///   group_avatars/<chat_id>.avatar          ← chat picture (file)
+    ///   group_avatars/<chat_id>/<pubkey>.avatar ← member pictures (subdir)
+    ///
+    /// New layout:
+    ///   group_avatars/<chat_id>/chat.avatar         ← chat picture
+    ///   group_avatars/<chat_id>/<pubkey>.avatar    ← member pictures
+    ///
+    /// Why: `delete_group_chat` becomes `rm -rf group_avatars/<chat_id>/`,
+    /// and a backup archive can copy a single subtree per chat.
+    pub(crate) fn fix_group_avatars_layout(&self) -> Result<(), MimirError> {
+        let root = self.resolve_avatar_path("group_avatars");
+        if !root.exists() {
+            return Ok(());
+        }
+        let entries = match std::fs::read_dir(&root) {
+            Ok(e) => e,
+            Err(_) => return Ok(()),
+        };
+
+        // Collect (chat_id, src_path) for any top-level <chat_id>.avatar
+        // file we find. Skip everything else — directories belong, hidden
+        // files / unrelated junk doesn't.
+        let mut moves: Vec<(i64, std::path::PathBuf)> = Vec::new();
+        for ent in entries.flatten() {
+            let path = ent.path();
+            if !path.is_file() { continue; }
+            let stem = match path.file_stem().and_then(|s| s.to_str()) {
+                Some(s) => s,
+                None => continue,
+            };
+            let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
+            if ext != "avatar" { continue; }
+            let chat_id: i64 = match stem.parse() {
+                Ok(n) => n,
+                Err(_) => continue,
+            };
+            moves.push((chat_id, path));
+        }
+
+        if moves.is_empty() {
+            return Ok(());
+        }
+
+        for (chat_id, src) in moves {
+            let dest_dir = root.join(chat_id.to_string());
+            if let Err(e) = std::fs::create_dir_all(&dest_dir) {
+                eprintln!("fix_group_avatars_layout: mkdir {dest_dir:?}: {e}");
+                continue;
+            }
+            let dest = dest_dir.join("chat.avatar");
+            // If a destination already exists (e.g. user re-set the avatar
+            // after the broken release), prefer the newer one and discard
+            // the legacy file.
+            if dest.exists() {
+                let _ = std::fs::remove_file(&src);
+            } else if let Err(e) = std::fs::rename(&src, &dest) {
+                // Cross-device or permission failure — fall back to copy.
+                if let Err(e2) = std::fs::copy(&src, &dest).and_then(|_| std::fs::remove_file(&src)) {
+                    eprintln!("fix_group_avatars_layout: move {src:?} → {dest:?}: rename={e}, copy={e2}");
+                    continue;
+                }
+            }
+
+            // Update the DB row to the new relative path. Only rewrite if
+            // it currently points at the legacy location, so we don't
+            // clobber an empty (cleared) avatar value.
+            let new_rel = format!("group_avatars/{chat_id}/chat.avatar");
+            let legacy_rel = format!("group_avatars/{chat_id}.avatar");
+            let conn = self.db();
+            conn.execute(
+                "UPDATE group_chats SET avatar = ?1
+                 WHERE chat_id = ?2 AND avatar = ?3",
+                rusqlite::params![new_rel, chat_id, legacy_rel],
+            ).ok();
+        }
+
+        Ok(())
+    }
 }
