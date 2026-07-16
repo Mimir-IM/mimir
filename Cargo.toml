@@ -1,6 +1,6 @@
 [package]
 name = "mimir"
-version = "0.3.3"
+version = "0.3.4"
 edition = "2024"
 authors = ["Revertron"]
 description = "Mimir messaging networking library (P2P + mediator)"
@@ -9,20 +9,20 @@ license = "MPL-2.0"
 [dependencies]
 ygg_stream       = { path = "../ygg_stream" }
 tokio            = { version = "1", features = ["full"] }
-uniffi           = { version = "0.31.0", features = ["build", "cli"] }
+uniffi           = { version = "0.32.0", features = ["build", "cli"] }
 ed25519-dalek    = { version = "2", features = ["rand_core"] }
 rand             = "0.8"
 thiserror        = "2"
 serde_json       = "1"
-rusqlite         = { version = "0.32", features = ["bundled"] }
+rusqlite         = { version = "0.40.1", features = ["bundled"] }
 hex              = "0.4"
 base64           = "0.22"
 tracing          = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # Group chat crypto
-chacha20poly1305 = "0.10"
+chacha20poly1305 = "0.11.0"
 x25519-dalek     = { version = "2", features = ["static_secrets"] }
-curve25519-dalek = "4"
+curve25519-dalek = "5.0.0"
 hkdf             = "0.13"
 sha2             = "0.11"
 
@@ -33,7 +33,7 @@ tracing-android = "0.2"
 tempfile = "3"
 
 [build-dependencies]
-uniffi = { version = "0.31.0", features = ["build"] }
+uniffi = { version = "0.32.0", features = ["build"] }
 
 [lib]
 name = "mimir"
