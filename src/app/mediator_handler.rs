@@ -239,10 +239,17 @@ fn handle_push_message(
     match inner.storage.add_group_message(
         chat_id, message_id, payload.guid, author, &inner.my_pubkey,
         payload.send_time, payload.msg_type, false,
-        validated, payload.reply_to, false,
+        validated.clone(), payload.reply_to, false,
     ) {
         Ok(local_id) => {
             inner.listener().on_group_message_received(chat_id, local_id, payload.msg_type, payload.reply_to);
+            // An attachment message carries only metadata; fetch the bytes now
+            // if the user's size cap allows, so images, voice and video
+            // messages are ready to play without a tap. Blocks this thread —
+            // the listener above has already run, so the UI is up to date.
+            super::auto_download::maybe_download_group(
+                inner, chat_id, payload.guid, payload.msg_type, &validated,
+            );
         }
         Err(e) => error!("Store group message failed: {e}"),
     }

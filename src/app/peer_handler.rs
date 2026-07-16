@@ -54,12 +54,20 @@ impl PeerEventListener for InternalPeerHandler {
         send_time: i64, edit_time: i64, msg_type: i32, data: Vec<u8>,
     ) {
         match self.inner.storage.add_message(
-            pubkey, guid, reply_to, true, true, send_time, edit_time, msg_type, data,
+            pubkey.clone(), guid, reply_to, true, true, send_time, edit_time, msg_type, data,
         ) {
             Ok(message_id) => {
-                let contact_id = self.inner.storage.get_message(message_id)
-                    .map(|m| m.contact_id).unwrap_or(0);
+                let stored = self.inner.storage.get_message(message_id);
+                let contact_id = stored.as_ref().map(|m| m.contact_id).unwrap_or(0);
                 self.inner.listener().on_message_received(contact_id, message_id, msg_type, reply_to);
+                // An attachment message carries only metadata; fetch the bytes
+                // now if the user's size cap allows, so images, voice and video
+                // messages are ready to play without a tap.
+                if let Some(data) = stored.as_ref().and_then(|m| m.data.as_ref()) {
+                    super::auto_download::maybe_download_p2p(
+                        &self.inner, &pubkey, guid, msg_type, data,
+                    );
+                }
             }
             Err(e) => error!("Failed to store P2P message: {e}"),
         }

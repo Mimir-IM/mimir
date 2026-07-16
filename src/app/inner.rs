@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicI64};
 use crate::call::CallClient;
 use crate::config::AppConfig;
 use crate::files::FilesNode;
@@ -100,6 +100,15 @@ pub(crate) struct AppInner {
     /// preference; defaults to `false` (everyone can send a contact
     /// request). Wrapped in an atomic so the FFI setter is lock-free.
     pub accept_only_from_contacts: AtomicBool,
+    /// Max attachment size (bytes) to fetch without asking the user, per
+    /// source: a contact, a stranger, or a group chat. `0` = never,
+    /// negative = always, positive = that many bytes — see
+    /// [`super::auto_download::within_cap`]. Seeded from [`AppConfig`] in
+    /// `start` and updated live by `MimirApp::set_auto_download`, so they are
+    /// atomics rather than reads off the `OnceLock` config.
+    pub auto_download_contacts: AtomicI64,
+    pub auto_download_others: AtomicI64,
+    pub auto_download_groups: AtomicI64,
 }
 
 impl AppInner {

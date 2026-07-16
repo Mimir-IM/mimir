@@ -2,6 +2,7 @@
 
 pub mod inner;
 pub mod member_info;
+pub(crate) mod auto_download;
 pub(crate) mod call_handler;
 pub(crate) mod info_provider;
 pub(crate) mod peer_handler;
@@ -61,6 +62,7 @@ impl MimirApp {
             }
         };
 
+        let defaults = crate::config::default_config();
         let inner = Arc::new(AppInner {
             storage,
             listener: OnceLock::new(),
@@ -73,6 +75,12 @@ impl MimirApp {
             subscribed_chats: Mutex::new(HashSet::new()),
             my_pubkey: pubkey.clone(),
             accept_only_from_contacts: std::sync::atomic::AtomicBool::new(false),
+            // Real caps are seeded from AppConfig in `start`; until then use the
+            // same defaults, so a `set_auto_download` call before `start` reads
+            // back consistently.
+            auto_download_contacts: std::sync::atomic::AtomicI64::new(defaults.auto_download_contacts),
+            auto_download_others: std::sync::atomic::AtomicI64::new(defaults.auto_download_others),
+            auto_download_groups: std::sync::atomic::AtomicI64::new(defaults.auto_download_groups),
         });
 
         info!("MimirApp opened (storage only), pubkey={}", hex::encode(&pubkey[..4]));
@@ -101,6 +109,15 @@ impl MimirApp {
         self.inner.config.set(config).ok();
 
         let cfg = self.inner.config();
+
+        // Publish the auto-download caps where the receive paths read them.
+        // `set_auto_download` overwrites these live when the user changes the
+        // setting; this is only the starting point.
+        self.set_auto_download(
+            cfg.auto_download_contacts,
+            cfg.auto_download_others,
+            cfg.auto_download_groups,
+        );
 
         // Create internal handlers.
         let info_prov = Box::new(info_provider::InternalInfoProvider { inner: self.inner.clone() });
@@ -293,29 +310,7 @@ impl MimirApp {
     /// `key` fields — all hex-encoded — produced by the group-chat file upload
     /// flow. Delegates the actual transfer to `FilesNode`.
     pub fn download_group_file(&self, chat_id: i64, guid: i64, dest_path: String) -> Result<(), MimirError> {
-        let files = self.inner.files()
-            .ok_or_else(|| MimirError::Connection("files node not ready".into()))?;
-        let msg = self.inner.storage.get_group_message_by_guid(chat_id, guid)
-            .ok_or_else(|| MimirError::Protocol(format!("group message {guid} not found in chat {chat_id}")))?;
-        let data = msg.data
-            .ok_or_else(|| MimirError::Protocol("group message has no metadata".into()))?;
-        let meta: serde_json::Value = serde_json::from_slice(&data)
-            .map_err(|e| MimirError::Protocol(format!("invalid file metadata JSON: {e}")))?;
-
-        let server_hex = meta.get("server").and_then(|v| v.as_str())
-            .ok_or_else(|| MimirError::Protocol("missing 'server' field".into()))?;
-        let hash_hex = meta.get("hash").and_then(|v| v.as_str())
-            .ok_or_else(|| MimirError::Protocol("missing 'hash' field".into()))?;
-        let key_str = meta.get("key").and_then(|v| v.as_str())
-            .ok_or_else(|| MimirError::Protocol("missing 'key' field".into()))?;
-
-        let server_pubkey = hex::decode(server_hex)
-            .map_err(|e| MimirError::Protocol(format!("invalid server hex: {e}")))?;
-        let file_hash = hex::decode(hash_hex)
-            .map_err(|e| MimirError::Protocol(format!("invalid hash hex: {e}")))?;
-        let encryption_key = decode_file_key(key_str)?;
-
-        files.download_file(server_pubkey, file_hash, guid, dest_path, encryption_key)
+        download_group_file_inner(&self.inner, chat_id, guid, dest_path)
     }
 
     /// Current state of a group chat subscription. Mirrors the strings emitted
@@ -739,6 +734,20 @@ impl MimirApp {
     pub fn set_accept_only_from_contacts(&self, only_contacts: bool) {
         self.inner.accept_only_from_contacts
             .store(only_contacts, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Set the max attachment size (bytes) fetched without asking the user, per
+    /// source. `0` = never auto-download, negative = always, positive = only
+    /// files up to that many bytes. Applies to images, files, voice and video
+    /// messages alike, and takes effect on the next inbound message — no
+    /// restart needed. Safe to call before or after `start()`, but `start()`
+    /// re-seeds these from [`AppConfig`], so the caller must pass the same
+    /// values in the config it starts with.
+    pub fn set_auto_download(&self, contacts: i64, others: i64, groups: i64) {
+        use std::sync::atomic::Ordering;
+        self.inner.auto_download_contacts.store(contacts, Ordering::Relaxed);
+        self.inner.auto_download_others.store(others, Ordering::Relaxed);
+        self.inner.auto_download_groups.store(groups, Ordering::Relaxed);
     }
 
     pub fn is_contact_muted(&self, id: i64) -> bool {
@@ -1173,6 +1182,37 @@ fn remove_attachment_files(attachments_dir: &str, names: &[String]) {
             }
         }
     }
+}
+
+/// Body of [`MimirApp::download_group_file`], callable from the internal
+/// handlers (which hold an `AppInner`, not a `MimirApp`). Blocks until the
+/// transfer finishes — call it on a dedicated thread, never from a callback.
+pub(crate) fn download_group_file_inner(
+    inner: &AppInner, chat_id: i64, guid: i64, dest_path: String,
+) -> Result<(), MimirError> {
+    let files = inner.files()
+        .ok_or_else(|| MimirError::Connection("files node not ready".into()))?;
+    let msg = inner.storage.get_group_message_by_guid(chat_id, guid)
+        .ok_or_else(|| MimirError::Protocol(format!("group message {guid} not found in chat {chat_id}")))?;
+    let data = msg.data
+        .ok_or_else(|| MimirError::Protocol("group message has no metadata".into()))?;
+    let meta: serde_json::Value = serde_json::from_slice(&data)
+        .map_err(|e| MimirError::Protocol(format!("invalid file metadata JSON: {e}")))?;
+
+    let server_hex = meta.get("server").and_then(|v| v.as_str())
+        .ok_or_else(|| MimirError::Protocol("missing 'server' field".into()))?;
+    let hash_hex = meta.get("hash").and_then(|v| v.as_str())
+        .ok_or_else(|| MimirError::Protocol("missing 'hash' field".into()))?;
+    let key_str = meta.get("key").and_then(|v| v.as_str())
+        .ok_or_else(|| MimirError::Protocol("missing 'key' field".into()))?;
+
+    let server_pubkey = hex::decode(server_hex)
+        .map_err(|e| MimirError::Protocol(format!("invalid server hex: {e}")))?;
+    let file_hash = hex::decode(hash_hex)
+        .map_err(|e| MimirError::Protocol(format!("invalid hash hex: {e}")))?;
+    let encryption_key = decode_file_key(key_str)?;
+
+    files.download_file(server_pubkey, file_hash, guid, dest_path, encryption_key)
 }
 
 fn decode_file_key(s: &str) -> Result<Vec<u8>, MimirError> {

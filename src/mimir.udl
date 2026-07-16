@@ -511,6 +511,13 @@ interface MimirApp {
     /// strangers are treated as blocked at the gate. Default false.
     void set_accept_only_from_contacts(boolean only_contacts);
 
+    /// Max attachment size (bytes) to fetch without asking the user, per
+    /// source. 0 = never, -1 = always, positive = up to that many bytes.
+    /// Applies to images, files, voice and video messages alike, and takes
+    /// effect on the next inbound message. `start` re-seeds these from
+    /// AppConfig, so pass the same values there.
+    void set_auto_download(i64 contacts, i64 others, i64 groups);
+
     // Peer addresses (storage-backed)
     [Throws=MimirError] void save_peer_address(bytes pubkey, string address, i32 port, i32 client_id, i32 priority, i64 expiration);
     sequence<PeerAddress> get_peer_addresses(bytes pubkey);
