@@ -9,6 +9,7 @@ pub(crate) mod peer_handler;
 pub(crate) mod mediator_handler;
 pub(crate) mod files_handler;
 pub(crate) mod group_ops;
+pub(crate) mod sibling_sync;
 pub mod send;
 
 use std::collections::HashSet;
@@ -61,6 +62,14 @@ impl MimirApp {
                 (kp.private_key, kp.public_key)
             }
         };
+
+        // Ensure this device has a stable, unique, non-zero client_id. It
+        // distinguishes our own clients (siblings) on the trackers and during
+        // sync. Older accounts (and freshly created ones) start at 0; assign
+        // one once and persist it.
+        if storage.get_account(1).map(|a| a.client_id).unwrap_or(0) == 0 {
+            storage.set_client_id(1, gen_client_id())?;
+        }
 
         let defaults = crate::config::default_config();
         let inner = Arc::new(AppInner {
@@ -123,6 +132,9 @@ impl MimirApp {
         let info_prov = Box::new(info_provider::InternalInfoProvider { inner: self.inner.clone() });
         let peer_handler = Box::new(peer_handler::InternalPeerHandler { inner: self.inner.clone() });
 
+        // This device's stable client_id (ensured non-zero in `open`).
+        let client_id = self.inner.storage.get_account(1).map(|a| a.client_id).unwrap_or(1);
+
         // Create PeerNode.
         let peer_node = PeerNode::new(
             signing_key,
@@ -131,11 +143,21 @@ impl MimirApp {
             cfg.peer_port,
             cfg.trackers.clone(),
             cfg.multicast_enabled,
+            client_id,
+            cfg.priority,
             peer_handler,
             info_prov,
         )?;
         let peer_arc = Arc::new(peer_node);
         self.inner.peer_node.set(peer_arc.clone()).ok();
+
+        // Enable sibling sync: replicate 1:1 messages + read/delivered state
+        // between our own clients. The listener must be set before the
+        // discovery loop starts.
+        peer_arc.set_sibling_sync_listener(Box::new(sibling_sync::InternalSiblingHandler {
+            inner: self.inner.clone(),
+        }));
+        peer_arc.start_sibling_sync();
 
         // Create MediatorNode.
         let med_handler = Box::new(mediator_handler::InternalMediatorHandler { inner: self.inner.clone() });
@@ -261,6 +283,10 @@ impl MimirApp {
         // their own outgoing messages disappear from the UI until refresh.
         let contact_id = self.inner.storage.get_contact_id(pubkey.clone());
         self.inner.listener().on_outgoing_message_stored(false, contact_id, local_id);
+        // Mirror this outgoing message to our other clients (siblings).
+        if let Some(m) = self.inner.storage.get_message(local_id) {
+            sibling_sync::forward_message(&self.inner, &pubkey, &m);
+        }
         // Send via PeerNode.
         if let Some(peer) = self.inner.peer() {
             peer.send_message(pubkey, guid, reply_to, send_time, 0, msg_type, data)?;
@@ -311,6 +337,27 @@ impl MimirApp {
     /// flow. Delegates the actual transfer to `FilesNode`.
     pub fn download_group_file(&self, chat_id: i64, guid: i64, dest_path: String) -> Result<(), MimirError> {
         download_group_file_inner(&self.inner, chat_id, guid, dest_path)
+    }
+
+    /// Request a 1:1 message's file attachment from our other devices
+    /// (siblings). Use when the user taps an attachment whose bytes aren't on
+    /// this device yet — e.g. a file above the eager sibling-sync size cap.
+    /// Broadcasts the request to all connected siblings; whoever holds the file
+    /// streams it back. The bytes arrive asynchronously and land in the
+    /// attachments dir; `on_messages_synced(contact_id)` fires when they do, so
+    /// the UI can re-check the file and open it.
+    pub fn download_sibling_file(&self, contact_id: i64, guid: i64) -> Result<(), MimirError> {
+        let msg = self.inner.storage.get_message_by_guid(guid)
+            .ok_or_else(|| MimirError::Io(format!("message {guid} not found")))?;
+        let data = msg.data
+            .ok_or_else(|| MimirError::Protocol("message has no metadata".into()))?;
+        let name = serde_json::from_slice::<serde_json::Value>(&data).ok()
+            .and_then(|v| v.get("name").and_then(|n| n.as_str()).map(|s| s.to_string()))
+            .ok_or_else(|| MimirError::Protocol("message has no attachment name".into()))?;
+        let contact = self.inner.storage.get_contact(contact_id)
+            .ok_or_else(|| MimirError::Io(format!("contact {contact_id} not found")))?;
+        sibling_sync::request_blob(&self.inner, &contact.pubkey, &name);
+        Ok(())
     }
 
     /// Current state of a group chat subscription. Mirrors the strings emitted
@@ -687,6 +734,22 @@ impl MimirApp {
         self.inner.storage.get_account(id)
     }
 
+    /// Assign this device a fresh, unique `client_id`. Use after restoring a
+    /// backup onto a SECOND device meant to run alongside the original (a
+    /// sibling): a whole-DB restore clones the source `client_id`, so without
+    /// this the two devices share an id and filter each other out instead of
+    /// syncing. Storage-only — safe to call between `open` and `start`; the new
+    /// value takes effect on the next `start`. (The ephemeral Yggdrasil key is
+    /// already regenerated every launch, so it needs no equivalent reset.)
+    pub fn regenerate_client_id(&self) -> Result<(), MimirError> {
+        let current = self.inner.storage.get_account(1).map(|a| a.client_id).unwrap_or(0);
+        let mut new_id = gen_client_id();
+        while new_id == current {
+            new_id = gen_client_id();
+        }
+        self.inner.storage.set_client_id(1, new_id)
+    }
+
     pub fn update_account_name(&self, id: i32, name: String) -> Result<(), MimirError> {
         self.inner.storage.update_account_name(id, name)
     }
@@ -803,7 +866,21 @@ impl MimirApp {
     }
 
     pub fn delete_message(&self, id: i64) -> Option<String> {
-        self.inner.storage.delete_message(id)
+        // Capture the row before deleting so we can replicate Saved-Messages
+        // note deletions to our other clients (-100 = Saved Messages sentinel).
+        let note_guid = self.inner.storage.get_message(id)
+            .filter(|m| m.contact_id == -100)
+            .map(|m| m.guid);
+        let filename = self.inner.storage.delete_message(id);
+        if let Some(guid) = note_guid {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as i64;
+            self.inner.storage.add_note_tombstone(guid, now);
+            sibling_sync::forward_note_delete(&self.inner, guid, now);
+        }
+        filename
     }
 
     pub fn generate_guid(&self, time: i64, data: Vec<u8>) -> i64 {
@@ -811,11 +888,24 @@ impl MimirApp {
     }
 
     pub fn set_message_read(&self, contact_id: i64, message_id: i64, read: bool) -> Result<(), MimirError> {
-        self.inner.storage.set_message_read(contact_id, message_id, read)
+        self.inner.storage.set_message_read(contact_id, message_id, read)?;
+        // Mirror the read-mark to our other clients (siblings).
+        if let (Some(m), Some(c)) = (
+            self.inner.storage.get_message(message_id),
+            self.inner.storage.get_contact(contact_id),
+        ) {
+            sibling_sync::forward_read(&self.inner, &c.pubkey, m.guid, read);
+        }
+        Ok(())
     }
 
     pub fn mark_all_read(&self, contact_id: i64) -> Result<(), MimirError> {
-        self.inner.storage.mark_all_read(contact_id)
+        self.inner.storage.mark_all_read(contact_id)?;
+        // Mirror "mark all read" to our other clients (siblings).
+        if let Some(c) = self.inner.storage.get_contact(contact_id) {
+            sibling_sync::forward_mark_all_read(&self.inner, &c.pubkey);
+        }
+        Ok(())
     }
 
     pub fn set_group_message_read(&self, chat_id: i64, id: i64, read: bool) -> Result<(), MimirError> {
@@ -839,7 +929,13 @@ impl MimirApp {
     // ── Drafts ───────────────────────────────────────────────────────────────
 
     pub fn save_draft(&self, chat_type: i32, chat_id: i64, text: Option<String>, media_uri: Option<String>, media_type: i32) -> Result<(), MimirError> {
-        self.inner.storage.save_draft(chat_type, chat_id, text, media_uri, media_type)
+        let timestamp = self.inner.storage.save_draft(chat_type, chat_id, text.clone(), media_uri, media_type)?;
+        // Replicate to siblings — text only (a media-only draft has no text to
+        // sync and must not look like a deletion tombstone).
+        if text.as_deref().map_or(false, |t| !t.is_empty()) {
+            sibling_sync::forward_draft(&self.inner, chat_type, chat_id, text, timestamp, false);
+        }
+        Ok(())
     }
 
     pub fn get_draft(&self, chat_type: i32, chat_id: i64) -> Option<StoredDraft> {
@@ -847,7 +943,10 @@ impl MimirApp {
     }
 
     pub fn delete_draft(&self, chat_type: i32, chat_id: i64) -> Result<(), MimirError> {
-        self.inner.storage.delete_draft(chat_type, chat_id)
+        let timestamp = self.inner.storage.delete_draft(chat_type, chat_id)?;
+        // Replicate the deletion (tombstone) to siblings.
+        sibling_sync::forward_draft(&self.inner, chat_type, chat_id, None, timestamp, true);
+        Ok(())
     }
 
     // ── Diagnostics ──────────────────────────────────────────────────────────
@@ -865,6 +964,15 @@ impl MimirApp {
     pub fn announce_to_trackers(&self) {
         if let Some(peer) = self.inner.peer() {
             peer.announce_to_trackers();
+        }
+    }
+
+    /// Set this device's announce priority among our own clients (siblings).
+    /// Persists to config-independent storage is the caller's concern; this
+    /// updates the live announce value and re-announces immediately.
+    pub fn set_priority(&self, priority: u8) {
+        if let Some(peer) = self.inner.peer() {
+            peer.set_priority(priority);
         }
     }
 
@@ -1180,6 +1288,18 @@ fn remove_attachment_files(attachments_dir: &str, names: &[String]) {
             if let Err(e) = std::fs::remove_file(&path) {
                 eprintln!("remove_attachment_files: {path:?}: {e}");
             }
+        }
+    }
+}
+
+/// Generate a random, non-zero, positive `client_id` for this device. Kept in
+/// the positive `i32` range so it round-trips losslessly between the storage
+/// column (`i32`), the Hello (`i32`), and the tracker record (`u32`).
+fn gen_client_id() -> i32 {
+    loop {
+        let v = (rand::random::<u32>() & 0x7fff_ffff) as i32;
+        if v != 0 {
+            return v;
         }
     }
 }

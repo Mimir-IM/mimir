@@ -78,6 +78,17 @@ impl MimirStorage {
         let conn = self.db();
         conn.query_row("SELECT privkey FROM accounts WHERE id = ?1", [id], |row| row.get(0)).ok()
     }
+
+    /// Set the device's `client_id` (used to distinguish our own clients
+    /// /siblings on the trackers and during sync).
+    pub fn set_client_id(&self, id: i32, client_id: i32) -> Result<(), MimirError> {
+        let conn = self.db();
+        conn.execute(
+            "UPDATE accounts SET client_id = ?1 WHERE id = ?2",
+            rusqlite::params![client_id, id],
+        ).map_err(|e| MimirError::Io(format!("set_client_id: {e}")))?;
+        Ok(())
+    }
 }
 
 fn now_ms() -> i64 {

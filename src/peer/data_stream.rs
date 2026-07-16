@@ -20,12 +20,12 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
-use ygg_stream::AsyncConn;
+use ygg_stream::{AsyncConn, AsyncNode};
 
-use crate::{InfoProvider, PeerEventListener};
-use super::protocol::{build_header, read_exact, read_i32, read_i64, MSG_TYPE_OK, MSG_TYPE_FILE_RESPONSE};
+use crate::{InfoProvider, PeerEventListener, SiblingSyncListener};
+use super::protocol::{build_header, read_exact, read_i32, read_i64, MSG_TYPE_OK, MSG_TYPE_FILE_RESPONSE, STREAM_ROLE_SIBLING_DATA};
 
 /// Encode a single file transfer frame for the persistent data stream.
 pub fn encode_data_frame(
@@ -363,4 +363,185 @@ async fn consume_bytes(conn: &Arc<AsyncConn>, count: usize) -> Result<(), String
         }
     }
     ::core::result::Result::Ok(())
+}
+
+// ── Sibling blob transfer ─────────────────────────────────────────────────────
+//
+// A one-shot stream per blob. Wire format after the `STREAM_ROLE_SIBLING_DATA`
+// role byte:
+//   [name_len : i32][name][contact : 32][size : i64][file bytes...]
+// `name` is the attachments-dir storage filename; `contact` the conversation
+// pubkey (for the UI refresh); `size` the exact byte count to read. The file is
+// streamed from/to disk in 64 KiB chunks, so arbitrary sizes use bounded memory.
+// Siblings share our identity and the link is authenticated+encrypted, so no
+// extra hash check is done; a truncated transfer leaves no file (the partial
+// temp is deleted, never renamed).
+
+const SIBLING_BLOB_MAX: i64 = 512 * 1024 * 1024;
+
+/// Open a fresh stream to a sibling at `eph` and stream the file at `file_path`,
+/// labelled with `name` and `contact`. Best-effort: logs and returns on any error.
+pub async fn send_sibling_blob(
+    node: Arc<AsyncNode>,
+    port: u16,
+    eph: [u8; 32],
+    name: String,
+    contact: Vec<u8>,
+    file_path: String,
+) {
+    if contact.len() != 32 {
+        return;
+    }
+    let meta = match tokio::fs::metadata(&file_path).await {
+        Ok(m) => m,
+        Err(e) => {
+            tracing::warn!("sibling blob: stat {} failed: {}", file_path, e);
+            return;
+        }
+    };
+    let size = meta.len() as i64;
+
+    let conn = match node.connect(&eph, port).await {
+        Ok(c) => Arc::new(c),
+        Err(e) => {
+            tracing::warn!("sibling blob: connect to {} failed: {}", hex::encode(&eph[..4]), e);
+            return;
+        }
+    };
+    if conn.write(&[STREAM_ROLE_SIBLING_DATA]).await.is_err() {
+        return;
+    }
+
+    let name_bytes = name.as_bytes();
+    let mut header = Vec::with_capacity(4 + name_bytes.len() + 32 + 8);
+    header.extend_from_slice(&(name_bytes.len() as i32).to_be_bytes());
+    header.extend_from_slice(name_bytes);
+    header.extend_from_slice(&contact);
+    header.extend_from_slice(&size.to_be_bytes());
+    if conn.write(&header).await.is_err() {
+        return;
+    }
+
+    let mut file = match tokio::fs::File::open(&file_path).await {
+        Ok(f) => f,
+        Err(e) => {
+            tracing::warn!("sibling blob: open {} failed: {}", file_path, e);
+            return;
+        }
+    };
+    let mut buf = vec![0u8; 65536];
+    loop {
+        match file.read(&mut buf).await {
+            Ok(0) => break,
+            Ok(n) => {
+                if conn.write(&buf[..n]).await.is_err() {
+                    break;
+                }
+            }
+            Err(e) => {
+                tracing::warn!("sibling blob: read {} failed: {}", file_path, e);
+                break;
+            }
+        }
+    }
+    conn.close().await;
+    tracing::info!("sibling blob: sent {} ({} bytes)", name, size);
+}
+
+/// Receive a single sibling blob stream (role byte already consumed by the
+/// accept loop). Writes to `<files_dir>/<name>` via a temp file, then notifies
+/// the app through `on_blob_received`. The accept loop has already verified the
+/// connecting peer is a known sibling; here we additionally reject path-unsafe
+/// names.
+pub async fn sibling_blob_recv_task(
+    conn: Arc<AsyncConn>,
+    info_cb: Arc<dyn InfoProvider>,
+    sibling_listener: Arc<dyn SiblingSyncListener>,
+) {
+    let name_len = match read_i32(&conn).await {
+        Ok(v) if (0..=1024).contains(&v) => v as usize,
+        _ => {
+            tracing::warn!("sibling blob recv: bad name length");
+            return;
+        }
+    };
+    let name = match read_exact(&conn, name_len).await {
+        Ok(b) => match String::from_utf8(b) {
+            Ok(s) => s,
+            Err(_) => return,
+        },
+        Err(_) => return,
+    };
+    // Defensive: storage names are random alphanum + extension; reject anything
+    // that looks like a path component.
+    if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") {
+        tracing::warn!("sibling blob recv: rejecting suspicious name {}", name);
+        return;
+    }
+    let contact = match read_exact(&conn, 32).await {
+        Ok(b) => b,
+        Err(_) => return,
+    };
+    let size = match read_i64(&conn).await {
+        Ok(v) if (0..=SIBLING_BLOB_MAX).contains(&v) => v,
+        _ => {
+            tracing::warn!("sibling blob recv: bad size for {}", name);
+            return;
+        }
+    };
+
+    let files_dir = info_cb.get_files_dir();
+    if tokio::fs::create_dir_all(&files_dir).await.is_err() {
+        return;
+    }
+    let temp_path = format!("{}/.sibrecv_{}.tmp", files_dir, name);
+    let final_path = format!("{}/{}", files_dir, name);
+
+    let mut file = match tokio::fs::File::create(&temp_path).await {
+        Ok(f) => f,
+        Err(e) => {
+            tracing::warn!("sibling blob recv: create temp {} failed: {}", temp_path, e);
+            return;
+        }
+    };
+
+    let mut remaining = size;
+    while remaining > 0 {
+        let want = (remaining as usize).min(65536);
+        match read_exact(&conn, want).await {
+            Ok(chunk) => {
+                if file.write_all(&chunk).await.is_err() {
+                    drop(file);
+                    let _ = tokio::fs::remove_file(&temp_path).await;
+                    return;
+                }
+                remaining -= chunk.len() as i64;
+            }
+            Err(_) => {
+                // Truncated transfer — discard the partial file.
+                drop(file);
+                let _ = tokio::fs::remove_file(&temp_path).await;
+                tracing::warn!("sibling blob recv: stream ended early for {}", name);
+                return;
+            }
+        }
+    }
+    if file.flush().await.is_err() {
+        drop(file);
+        let _ = tokio::fs::remove_file(&temp_path).await;
+        return;
+    }
+    drop(file);
+
+    if tokio::fs::rename(&temp_path, &final_path).await.is_err() {
+        // Cross-filesystem fallback.
+        if tokio::fs::copy(&temp_path, &final_path).await.is_err() {
+            let _ = tokio::fs::remove_file(&temp_path).await;
+            return;
+        }
+        let _ = tokio::fs::remove_file(&temp_path).await;
+    }
+
+    tracing::info!("sibling blob recv: stored {} ({} bytes)", name, size);
+    sibling_listener.on_blob_received(contact, name);
 }

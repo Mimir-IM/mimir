@@ -33,6 +33,9 @@ pub const MSG_TYPE_CONTACT_REQUEST: i32  = 3000;
 pub const MSG_TYPE_CONTACT_RESPONSE: i32 = 3001;
 pub const MSG_TYPE_FILE_REQUEST: i32     = 4000;
 pub const MSG_TYPE_FILE_RESPONSE: i32    = 4001;
+/// Sibling-sync frame: carries an opaque, length-prefixed app-level sync
+/// payload exchanged only between our own clients (same identity key).
+pub const MSG_TYPE_SYNC: i32             = 5000;
 pub const MSG_TYPE_OK: i32               = 32767;
 
 pub const PROTOCOL_VERSION: i32 = 1;
@@ -41,6 +44,9 @@ pub const PROTOCOL_VERSION: i32 = 1;
 /// Tells the acceptor how to handle the stream.
 pub const STREAM_ROLE_CONTROL: u8 = 0x00;
 pub const STREAM_ROLE_DATA:    u8 = 0x01;
+/// A one-shot stream carrying a single file/image blob between our own clients
+/// (siblings), in response to a `K_BLOB_REQ` on the sync channel.
+pub const STREAM_ROLE_SIBLING_DATA: u8 = 0x02;
 
 /// Maximum avatar size we are willing to receive (50 KiB).
 const MAX_AVATAR_SIZE: usize = 50 * 1024;
@@ -420,6 +426,23 @@ pub async fn write_message(conn: &AsyncConn, msg: &P2pMessage) -> Result<(), Mim
     buf.extend_from_slice(&msg.data);
     conn.write(&buf).await.map_err(|e| MimirError::Io(e))?;
     Ok(())
+}
+
+// ── Sibling sync ──────────────────────────────────────────────────────────────
+
+/// Read a MSG_TYPE_SYNC payload (header consumed): a single length-prefixed blob.
+pub async fn read_sync(conn: &AsyncConn) -> Result<Vec<u8>, MimirError> {
+    read_blob_i32(conn).await
+}
+
+/// Encode a MSG_TYPE_SYNC frame wrapping `payload` as `[len:4][payload]`.
+pub fn encode_sync(payload: &[u8]) -> Vec<u8> {
+    let payload_len = 4 + payload.len();
+    let mut buf = Vec::with_capacity(16 + payload_len);
+    buf.extend_from_slice(&build_header(MSG_TYPE_SYNC, payload_len as i64));
+    buf.extend_from_slice(&(payload.len() as i32).to_be_bytes());
+    buf.extend_from_slice(payload);
+    buf
 }
 
 // ── Call messages ─────────────────────────────────────────────────────────────

@@ -17,6 +17,25 @@ pub trait InfoProvider: Send + Sync {
     fn get_contact_flags(&self, pubkey: Vec<u8>) -> i32;
 }
 
+/// Receives sibling-sync transport events. A "sibling" is another of our own
+/// clients (a device sharing our identity key). PeerNode handles the transport
+/// (discovery, authenticated connections, keep-alive, framing); the
+/// implementor speaks the sync sub-protocol over the opaque payloads.
+/// All callbacks are invoked from Rust connection tasks and must return quickly.
+pub trait SiblingSyncListener: Send + Sync {
+    /// A sibling connection (identified by its stable `client_id`) is up.
+    /// A good moment to start on-connect reconciliation.
+    fn on_sibling_connected(&self, client_id: u32);
+    /// A sibling connection dropped.
+    fn on_sibling_disconnected(&self, client_id: u32);
+    /// A sync payload arrived from the sibling `client_id`.
+    fn on_sibling_sync(&self, client_id: u32, payload: Vec<u8>);
+    /// A file/image blob requested from a sibling finished downloading and is
+    /// now on disk under `name` in the attachments dir. `contact_pubkey`
+    /// identifies the conversation it belongs to (for a UI refresh).
+    fn on_blob_received(&self, contact_pubkey: Vec<u8>, name: String);
+}
+
 /// Receives P2P networking events. All callbacks are invoked from Rust
 /// connection tasks and must return quickly.
 pub trait PeerEventListener: Send + Sync {

@@ -6,6 +6,10 @@ use super::{MimirStorage, StoredMessage};
 /// Mimir message-type constants. Mirrors the Kotlin / Android values.
 const MSG_TYPE_CALL: i32 = 2;
 
+/// Sentinel contact_id for "Saved Messages" notes. Mirror of the constant in
+/// `app/send.rs` (and the Kotlin `ChatListItem.SAVED_MESSAGES_CONTACT_ID`).
+const SAVED_MESSAGES_CONTACT_ID: i64 = -100;
+
 /// Compute the initial `read` flag for a freshly-stored message:
 ///   - outgoing rows are immediately `read` (no badge against ourselves);
 ///   - incoming **call** rows are auto-`read` so missed-call entries don't
@@ -87,6 +91,175 @@ impl MimirStorage {
              FROM messages WHERE guid = ?1",
             [guid], |row| read_message(row),
         ).ok()
+    }
+
+    /// True if a message with `guid` already exists for `contact_id`.
+    /// Used by sibling sync to dedup before inserting a replicated message.
+    pub fn message_exists(&self, contact_id: i64, guid: i64) -> bool {
+        let conn = self.db();
+        conn.query_row(
+            "SELECT 1 FROM messages WHERE contact_id = ?1 AND guid = ?2 LIMIT 1",
+            rusqlite::params![contact_id, guid],
+            |_| Ok(()),
+        ).is_ok()
+    }
+
+    /// Insert a message replicated from one of our own clients (sibling sync).
+    /// Unlike `add_message`, the `read` flag is taken verbatim from the source
+    /// rather than derived. Dedups by `(contact_id, guid)`: returns the new row
+    /// id, or `None` if the message already existed.
+    pub fn add_synced_message(
+        &self, contact_pubkey: Vec<u8>, guid: i64, reply_to: i64,
+        incoming: bool, delivered: bool, read: bool,
+        send_time: i64, edit_time: i64, msg_type: i32, data: Vec<u8>,
+    ) -> Result<Option<i64>, MimirError> {
+        let contact_id = self.add_contact(contact_pubkey, String::new())?;
+        if self.message_exists(contact_id, guid) {
+            return Ok(None);
+        }
+        let conn = self.db();
+        conn.execute(
+            "INSERT INTO messages (contact_id, guid, reply_to, incoming, delivered, read, send_time, edit_time, msg_type, data)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            rusqlite::params![contact_id, guid, reply_to, incoming as i32, delivered as i32, read as i32, send_time, edit_time, msg_type, data],
+        ).map_err(|e| MimirError::Io(format!("add_synced_message: {e}")))?;
+        Ok(Some(conn.last_insert_rowid()))
+    }
+
+    // ── Saved-Messages note sync helpers ────────────────────────────────────
+
+    /// Insert (or, for a strictly-newer edit, update in place) a Saved-Messages
+    /// note replicated from one of our own clients. Dedups by `(contact_id,
+    /// guid)`. Returns the row id when a row was inserted or updated, or `None`
+    /// when we already hold an equal-or-newer copy. Flags are taken verbatim
+    /// from the source (notes are always outgoing + delivered).
+    pub fn add_synced_local_message(
+        &self, contact_id: i64, guid: i64, reply_to: i64,
+        incoming: bool, delivered: bool, read: bool,
+        send_time: i64, edit_time: i64, msg_type: i32, data: Vec<u8>,
+    ) -> Result<Option<i64>, MimirError> {
+        let conn = self.db();
+        let existing: Option<(i64, i64)> = conn.query_row(
+            "SELECT id, edit_time FROM messages WHERE contact_id = ?1 AND guid = ?2",
+            rusqlite::params![contact_id, guid],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).ok();
+        if let Some((id, local_edit)) = existing {
+            // Already have it — only overwrite on a strictly-newer edit (LWW).
+            if edit_time > local_edit {
+                conn.execute(
+                    "UPDATE messages SET reply_to = ?1, edit_time = ?2, msg_type = ?3, data = ?4 WHERE id = ?5",
+                    rusqlite::params![reply_to, edit_time, msg_type, data, id],
+                ).map_err(|e| MimirError::Io(format!("add_synced_local_message update: {e}")))?;
+                return Ok(Some(id));
+            }
+            return Ok(None);
+        }
+        conn.execute(
+            "INSERT INTO messages (contact_id, guid, reply_to, incoming, delivered, read, send_time, edit_time, msg_type, data)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            rusqlite::params![contact_id, guid, reply_to, incoming as i32, delivered as i32, read as i32, send_time, edit_time, msg_type, data],
+        ).map_err(|e| MimirError::Io(format!("add_synced_local_message insert: {e}")))?;
+        Ok(Some(conn.last_insert_rowid()))
+    }
+
+    /// Delete a Saved-Messages note by guid. Returns the attachment storage
+    /// filename if the note carried one, so the caller can remove the file.
+    pub fn delete_note_by_guid(&self, guid: i64) -> Option<String> {
+        let conn = self.db();
+        let filename: Option<String> = conn.query_row(
+            "SELECT data FROM messages WHERE contact_id = ?1 AND guid = ?2 AND (msg_type = 1 OR msg_type = 3)",
+            rusqlite::params![SAVED_MESSAGES_CONTACT_ID, guid],
+            |row| {
+                let data: Option<Vec<u8>> = row.get(0)?;
+                Ok(data.and_then(|d| extract_attachment_name(&d)))
+            },
+        ).unwrap_or(None);
+        conn.execute(
+            "DELETE FROM messages WHERE contact_id = ?1 AND guid = ?2",
+            rusqlite::params![SAVED_MESSAGES_CONTACT_ID, guid],
+        ).ok();
+        filename
+    }
+
+    /// Compact reconciliation index for Saved-Messages notes: the most recent
+    /// `limit` notes as `(guid, edit_time)`, newest first.
+    pub fn get_note_index(&self, limit: i32) -> Vec<(i64, i64)> {
+        let conn = self.db();
+        let mut stmt = match conn.prepare(
+            "SELECT guid, edit_time FROM messages WHERE contact_id = ?1 ORDER BY id DESC LIMIT ?2"
+        ) {
+            Ok(s) => s,
+            Err(_) => return vec![],
+        };
+        stmt.query_map(rusqlite::params![SAVED_MESSAGES_CONTACT_ID, limit], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+        })
+        .map(|rows| rows.filter_map(|r| r.ok()).collect())
+        .unwrap_or_default()
+    }
+
+    /// Record (or bump) a note-deletion tombstone. Keeps the latest `deleted_at`
+    /// so a stale replay can't move the tombstone backwards.
+    pub fn add_note_tombstone(&self, guid: i64, deleted_at: i64) {
+        let conn = self.db();
+        let _ = conn.execute(
+            "INSERT INTO note_tombstones (guid, deleted_at) VALUES (?1, ?2)
+             ON CONFLICT(guid) DO UPDATE SET deleted_at = max(deleted_at, excluded.deleted_at)",
+            rusqlite::params![guid, deleted_at],
+        );
+    }
+
+    /// All note-deletion tombstones as `(guid, deleted_at)`.
+    pub fn get_note_tombstones(&self) -> Vec<(i64, i64)> {
+        let conn = self.db();
+        let mut stmt = match conn.prepare("SELECT guid, deleted_at FROM note_tombstones") {
+            Ok(s) => s,
+            Err(_) => return vec![],
+        };
+        stmt.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))
+            .map(|rows| rows.filter_map(|r| r.ok()).collect())
+            .unwrap_or_default()
+    }
+
+    /// The deletion timestamp for `guid`, if a tombstone exists.
+    pub fn note_tombstone_at(&self, guid: i64) -> Option<i64> {
+        let conn = self.db();
+        conn.query_row(
+            "SELECT deleted_at FROM note_tombstones WHERE guid = ?1",
+            [guid], |row| row.get(0),
+        ).ok()
+    }
+
+    /// Set a message's `read` flag by `(contact_pubkey, guid)`. Used to apply a
+    /// read-mark replicated from a sibling. No-op if the message isn't present.
+    pub fn set_read_by_guid(&self, contact_pubkey: Vec<u8>, guid: i64, read: bool) -> Result<(), MimirError> {
+        let contact_id = self.get_contact_id(contact_pubkey);
+        if contact_id == 0 { return Ok(()); }
+        let conn = self.db();
+        conn.execute(
+            "UPDATE messages SET read = ?1 WHERE contact_id = ?2 AND guid = ?3",
+            rusqlite::params![read as i32, contact_id, guid],
+        ).map_err(|e| MimirError::Io(format!("set_read_by_guid: {e}")))?;
+        Ok(())
+    }
+
+    /// Compact reconciliation index for a contact: the most recent `limit`
+    /// messages as `(guid, read, delivered)`, newest first. Used by sibling
+    /// sync to diff message sets without transferring message bodies.
+    pub fn get_message_index(&self, contact_id: i64, limit: i32) -> Vec<(i64, bool, bool)> {
+        let conn = self.db();
+        let mut stmt = match conn.prepare(
+            "SELECT guid, read, delivered FROM messages WHERE contact_id = ?1 ORDER BY id DESC LIMIT ?2"
+        ) {
+            Ok(s) => s,
+            Err(_) => return vec![],
+        };
+        stmt.query_map(rusqlite::params![contact_id, limit], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, i32>(1)? != 0, row.get::<_, i32>(2)? != 0))
+        })
+        .map(|rows| rows.filter_map(|r| r.ok()).collect())
+        .unwrap_or_default()
     }
 
     /// Get messages for a contact, paginated. Pass `before_id = 0` for latest.

@@ -150,6 +150,11 @@ pub fn create_schema(conn: &Connection) -> Result<(), MimirError> {
             PRIMARY KEY(chat_type, chat_id)
         );
 
+        CREATE TABLE IF NOT EXISTS note_tombstones (
+            guid        INTEGER PRIMARY KEY,
+            deleted_at  INTEGER NOT NULL
+        );
+
         CREATE TABLE IF NOT EXISTS blocked_contacts (
             pubkey      BLOB    PRIMARY KEY
         );

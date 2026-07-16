@@ -9,7 +9,7 @@ pub mod ygg_selector;
 use std::collections::HashMap;
 use std::sync::Once;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use ed25519_dalek::SigningKey;
 use rand::seq::SliceRandom;
@@ -19,10 +19,10 @@ use tracing::info;
 use ygg_stream::AsyncNode;
 
 
-use crate::{CallStatus, InfoProvider, MimirError, PeerEventListener};
-use connection::{ConnContext, OutgoingCmd, run_inbound, run_outbound};
+use crate::{CallStatus, InfoProvider, MimirError, PeerEventListener, SiblingSyncListener};
+use connection::{ConnContext, OutgoingCmd, run_inbound, run_outbound, run_sibling_outbound};
 use data_stream::data_recv_task;
-use protocol::{read_exact, STREAM_ROLE_CONTROL, STREAM_ROLE_DATA};
+use protocol::{read_exact, STREAM_ROLE_CONTROL, STREAM_ROLE_DATA, STREAM_ROLE_SIBLING_DATA};
 use resolver::Resolver;
 use ygg_selector::{YggSelector, run_selector};
 
@@ -157,6 +157,14 @@ struct PeerState {
     /// Maps file name → declared size for pending file requests.
     /// Shared with data_recv_task to reject oversized responses.
     pending_file_sizes: Arc<Mutex<HashMap<String, i64>>>,
+    /// Live sibling connections (our own clients): client_id → raw control-frame
+    /// sender. Populated/cleared by the sibling loop in connection.rs.
+    sibling_registry: Arc<Mutex<HashMap<u32, mpsc::UnboundedSender<Vec<u8>>>>>,
+    /// Sibling client_id → its current ephemeral key. Used to open blob streams
+    /// and to authorize inbound blob streams. Populated/cleared by sibling_loop.
+    sibling_eph: Arc<Mutex<HashMap<u32, [u8; 32]>>>,
+    /// Sink for sibling-sync events. Set once via `set_sibling_sync_listener`.
+    sibling_listener: OnceLock<Arc<dyn SiblingSyncListener>>,
 }
 
 impl PeerState {
@@ -172,6 +180,9 @@ impl PeerState {
             eph_to_perm: Arc::clone(&self.eph_to_perm),
             ctrl_write_txs: Arc::clone(&self.ctrl_write_txs),
             pending_file_sizes: Arc::clone(&self.pending_file_sizes),
+            sibling_registry: Arc::clone(&self.sibling_registry),
+            sibling_eph: Arc::clone(&self.sibling_eph),
+            sibling_listener: self.sibling_listener.get().cloned(),
         })
     }
 
@@ -225,6 +236,8 @@ pub struct PeerNode {
     announce_started: AtomicBool,
     /// Wakes the announce loop from its inter-announcement sleep immediately.
     announce_notify: Arc<tokio::sync::Notify>,
+    /// Guards against starting multiple sibling-discovery loops.
+    sibling_started: AtomicBool,
     selector: Arc<YggSelector>,
 }
 
@@ -243,6 +256,8 @@ impl PeerNode {
         peer_port: u16,
         trackers: Vec<String>,
         multicast: bool,
+        client_id: i32,
+        priority: u8,
         event_listener: Box<dyn PeerEventListener>,
         info_provider: Box<dyn InfoProvider>
     ) -> Result<Self, MimirError> {
@@ -313,6 +328,8 @@ impl PeerNode {
             Arc::clone(&node),
             Arc::clone(&sk),
             our_eph_pubkey,
+            client_id as u32,
+            priority,
             &trackers,
         ));
         let eph_to_perm: Arc<Mutex<HashMap<[u8; 32], [u8; 32]>>> =
@@ -325,7 +342,7 @@ impl PeerNode {
             signing_key: Arc::clone(&sk),
             node: Arc::clone(&node),
             peer_port,
-            client_id: 1,
+            client_id,
             contacts,
             event_cb: event_wrapper,
             info_cb: info_provider,
@@ -333,6 +350,9 @@ impl PeerNode {
             eph_to_perm,
             ctrl_write_txs,
             pending_file_sizes: Arc::new(Mutex::new(HashMap::new())),
+            sibling_registry: Arc::new(Mutex::new(HashMap::new())),
+            sibling_eph: Arc::new(Mutex::new(HashMap::new())),
+            sibling_listener: OnceLock::new(),
         });
 
         // Spawn the inbound-accept loop.
@@ -390,6 +410,35 @@ impl PeerNode {
                                                     None => {
                                                         tracing::warn!("Accept data: unknown eph key {}, dropping",
                                                                    hex::encode(contact_eph));
+                                                    }
+                                                }
+                                            }
+                                            STREAM_ROLE_SIBLING_DATA => {
+                                                // An incoming blob from one of our own clients.
+                                                // Only accept it from a KNOWN sibling so a
+                                                // random peer can't write into our attachments dir.
+                                                let eph: [u8; 32] = match conn.public_key().try_into() {
+                                                    Ok(k) => k,
+                                                    Err(_) => {
+                                                        tracing::warn!("Accept sibling-data: unexpected eph key length");
+                                                        return;
+                                                    }
+                                                };
+                                                let is_sibling = s.sibling_eph
+                                                    .lock().unwrap()
+                                                    .values().any(|v| *v == eph);
+                                                if !is_sibling {
+                                                    tracing::warn!("Accept sibling-data: unknown sibling eph {}, dropping",
+                                                               hex::encode(eph));
+                                                    return;
+                                                }
+                                                match s.sibling_listener.get().cloned() {
+                                                    Some(sl) => {
+                                                        let ic = Arc::clone(&s.info_cb);
+                                                        tokio::spawn(data_stream::sibling_blob_recv_task(conn, ic, sl));
+                                                    }
+                                                    None => {
+                                                        tracing::warn!("Accept sibling-data: no sibling listener set, dropping");
                                                     }
                                                 }
                                             }
@@ -473,6 +522,7 @@ impl PeerNode {
             stop_tx,
             announce_started: AtomicBool::new(false),
             announce_notify: Arc::new(tokio::sync::Notify::new()),
+            sibling_started: AtomicBool::new(false),
             selector,
         })
     }
@@ -811,6 +861,91 @@ impl PeerNode {
         });
     }
 
+    /// Set this device's announce priority among our own clients (siblings)
+    /// and immediately re-announce so the trackers learn the new value.
+    pub fn set_priority(&self, priority: u8) {
+        self.state.resolver.set_priority(priority);
+        // Kick the announce loop if it's running; otherwise this is a no-op
+        // until announce_to_trackers() starts it.
+        self.announce_notify.notify_one();
+    }
+
+    // ── Sibling sync ──────────────────────────────────────────────────────────
+
+    /// Register the sink for sibling-sync events. Must be called before
+    /// `start_sibling_sync`. Idempotent (first listener wins).
+    pub fn set_sibling_sync_listener(&self, listener: Box<dyn SiblingSyncListener>) {
+        let _ = self.state.sibling_listener.set(Arc::from(listener));
+    }
+
+    /// Start the background sibling discovery + connection-maintenance loop.
+    /// No-op if no listener has been set or if already started. The loop
+    /// periodically resolves our own identity on the trackers and maintains a
+    /// deduped full mesh of authenticated connections to our other devices.
+    pub fn start_sibling_sync(&self) {
+        if self.state.sibling_listener.get().is_none() {
+            tracing::warn!("start_sibling_sync called before set_sibling_sync_listener; ignoring");
+            return;
+        }
+        if self.sibling_started.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let state = Arc::clone(&self.state);
+        let mut stop_rx = self.stop_tx.subscribe();
+        self.rt.spawn(async move {
+            let interval = Duration::from_secs(60);
+            loop {
+                if state.node.count_active_peers().await > 0 {
+                    maintain_siblings(&state).await;
+                }
+                tokio::select! {
+                    biased;
+                    _ = stop_rx.recv() => break,
+                    _ = sleep(interval)  => {}
+                }
+            }
+        });
+    }
+
+    /// Send a sync payload to a specific connected sibling.
+    /// Returns `false` if that sibling isn't currently connected.
+    pub fn send_to_sibling(&self, client_id: u32, payload: Vec<u8>) -> bool {
+        let frame = protocol::encode_sync(&payload);
+        let map = self.state.sibling_registry.lock().unwrap();
+        match map.get(&client_id) {
+            Some(tx) => tx.send(frame).is_ok(),
+            None => false,
+        }
+    }
+
+    /// Broadcast a sync payload to every currently-connected sibling.
+    pub fn broadcast_to_siblings(&self, payload: Vec<u8>) {
+        let frame = protocol::encode_sync(&payload);
+        let map = self.state.sibling_registry.lock().unwrap();
+        for tx in map.values() {
+            let _ = tx.send(frame.clone());
+        }
+    }
+
+    /// Stream a file blob to a sibling over a fresh `STREAM_ROLE_SIBLING_DATA`
+    /// stream. `name` is the attachments-dir storage filename, `contact` the
+    /// conversation pubkey, `file_path` the absolute source path. Fire-and-forget
+    /// (runs on the runtime); no-op if the sibling isn't currently connected.
+    pub fn send_blob_to_sibling(&self, client_id: u32, name: String, contact: Vec<u8>, file_path: String) {
+        let eph = match self.state.sibling_eph.lock().unwrap().get(&client_id).copied() {
+            Some(e) => e,
+            None => {
+                tracing::warn!("send_blob_to_sibling: sibling {} not connected", client_id);
+                return;
+            }
+        };
+        let node = Arc::clone(&self.state.node);
+        let port = self.state.peer_port;
+        self.rt.spawn(async move {
+            data_stream::send_sibling_blob(node, port, eph, name, contact, file_path).await;
+        });
+    }
+
     // ── Crate-internal accessors (used by MediatorNode) ──────────────────────
 
     pub(crate) fn ygg_node(&self) -> Arc<AsyncNode> {
@@ -873,6 +1008,39 @@ impl PeerNode {
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
+
+/// One discovery pass: resolve our own identity on the trackers and dial any
+/// not-yet-connected siblings. To avoid both sides dialing (a double mesh
+/// edge), only the device with the SMALLER client_id dials; the larger accepts.
+async fn maintain_siblings(state: &Arc<PeerState>) {
+    let our_client_id = state.client_id as u32;
+    let siblings = state.resolver.query_siblings().await;
+    for s in siblings {
+        // Skip if a connection to this sibling already exists.
+        if state.sibling_registry.lock().unwrap().contains_key(&s.client_id) {
+            continue;
+        }
+        // Dedup full-mesh dialing: smaller client_id dials the larger.
+        if our_client_id >= s.client_id {
+            continue;
+        }
+        match state.node.connect(&s.addr, state.peer_port).await {
+            Ok(conn) => {
+                let ctx = state.make_ctx();
+                let conn = Arc::new(conn);
+                if !run_sibling_outbound(conn, s.client_id, ctx).await {
+                    tracing::warn!("sibling dial to client {} failed auth", s.client_id);
+                }
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "sibling dial to {} (client {}) failed: {}",
+                    hex::encode(&s.addr[..4]), s.client_id, e
+                );
+            }
+        }
+    }
+}
 
 fn vec_to_key(v: &[u8]) -> Result<[u8; 32], MimirError> {
     v.try_into().map_err(|_| {

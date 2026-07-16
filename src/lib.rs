@@ -15,7 +15,7 @@ pub mod storage;
 pub mod tlv;
 pub mod types;
 
-pub use callbacks::{FilesEventListener, InfoProvider, MediatorEventListener, PeerEventListener};
+pub use callbacks::{FilesEventListener, InfoProvider, MediatorEventListener, PeerEventListener, SiblingSyncListener};
 pub use crypto::{decrypt_message, decrypt_shared_key, encrypt_message, encrypt_shared_key, generate_shared_key};
 pub use error::MimirError;
 pub use messages::{parse_system_message, serialize_group_payload, deserialize_group_payload, validate_message_data, GroupPayload, SystemMessage};
@@ -23,7 +23,7 @@ pub use messages::{parse_system_message, serialize_group_payload, deserialize_gr
 // are kept as Rust-internal helpers (used by app::*), but no longer exposed via UniFFI — see mimir.udl.
 pub use app::{MimirApp, AppEventListener};
 pub use app::send::AttachmentSpec;
-pub use config::{AppConfig, load_config, save_config, default_config};
+pub use config::{AppConfig, load_config, save_config, default_config, default_ygg_peers};
 pub use identity::{KeyPair, generate_keypair, keypair_from_seed};
 pub use storage::{StoredAccount, StoredContact, PeerAddress, StoredMessage, StoredGroupChat, StoredGroupMessage, StoredMember, StoredInvite, StoredContactRequest, StoredDraft, MemberUpdate, Reaction, ReactionTarget, FileItem, FixStats};
 // MimirStorage itself is internal now (only MimirApp wraps it) and no longer

@@ -25,7 +25,7 @@ use tokio::sync::mpsc;
 use ygg_stream::{AsyncConn, AsyncNode};
 
 use crate::{
-    CallStatus, ContactInfo, InfoProvider, MimirError, PeerEventListener,
+    CallStatus, ContactInfo, InfoProvider, MimirError, PeerEventListener, SiblingSyncListener,
 };
 use super::data_stream::encode_data_frame;
 use super::protocol::*;
@@ -94,6 +94,18 @@ pub struct ConnContext {
     /// Populated by `request_file`, checked by `data_recv_task` to reject
     /// responses whose actual size exceeds the declared size.
     pub pending_file_sizes: Arc<Mutex<HashMap<String, i64>>>,
+    /// Live sibling connections (our own clients): client_id → raw control-frame
+    /// sender. Populated/cleared by `sibling_loop`; read by
+    /// `PeerNode::send_to_sibling` / `broadcast_to_siblings`.
+    pub sibling_registry: Arc<Mutex<HashMap<u32, mpsc::UnboundedSender<Vec<u8>>>>>,
+    /// Sibling client_id → its current ephemeral Yggdrasil key. Lets us open a
+    /// blob (`STREAM_ROLE_SIBLING_DATA`) stream to a sibling by client_id, and
+    /// lets the accept loop verify an inbound blob stream is from a known
+    /// sibling. Populated/cleared by `sibling_loop`.
+    pub sibling_eph: Arc<Mutex<HashMap<u32, [u8; 32]>>>,
+    /// Sink for sibling-sync events + payloads. `None` until sibling sync is
+    /// enabled via `PeerNode::set_sibling_sync_listener`.
+    pub sibling_listener: Option<Arc<dyn SiblingSyncListener>>,
 }
 
 // ── Entry points ──────────────────────────────────────────────────────────────
@@ -108,7 +120,16 @@ pub async fn run_inbound(conn: Arc<AsyncConn>, ctx: Arc<ConnContext>) -> Option<
         .await;
 
     match auth_result {
-        Ok(Ok(contact_key)) => {
+        Ok(Ok((contact_key, remote_client_id))) => {
+            // Sibling connection: the authenticated remote holds OUR identity
+            // key. Don't register it as a contact and don't open a data stream —
+            // just run the lightweight sibling loop.
+            if contact_key == ctx.our_pubkey {
+                let (write_tx, write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+                tokio::spawn(sibling_loop(conn, remote_client_id as u32, write_tx, write_rx, ctx));
+                return None;
+            }
+
             // Contact's ephemeral Yggdrasil routing key (used to open/accept data streams).
             let contact_eph: [u8; 32] = match conn.public_key().try_into() {
                 Ok(k) => k,
@@ -221,6 +242,148 @@ pub async fn run_outbound(conn: Arc<AsyncConn>, contact_key: [u8; 32], ctx: Arc<
     }
 }
 
+/// Drive an **outbound sibling** connection (to one of our own clients).
+/// Returns `true` if auth succeeded and the sibling loop was spawned.
+///
+/// A sibling holds our own identity key, so the peer we authenticate against is
+/// effectively ourselves (`contact_key = our_pubkey`). No data stream is opened.
+pub async fn run_sibling_outbound(
+    conn: Arc<AsyncConn>,
+    remote_client_id: u32,
+    ctx: Arc<ConnContext>,
+) -> bool {
+    if conn.write(&[STREAM_ROLE_CONTROL]).await.is_err() {
+        tracing::warn!("Sibling outbound: failed to write control role byte");
+        return false;
+    }
+
+    let our_pubkey = ctx.our_pubkey;
+    let auth_result = tokio::time::timeout(AUTH_TIMEOUT, auth_outbound(&conn, &ctx, &our_pubkey)).await;
+    match auth_result {
+        Ok(Ok(())) => {
+            let (write_tx, write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+            tokio::spawn(sibling_loop(conn, remote_client_id, write_tx, write_rx, ctx));
+            true
+        }
+        Ok(Err(e)) => {
+            tracing::warn!("Sibling outbound auth failed: {}", e);
+            false
+        }
+        Err(_) => {
+            tracing::warn!("Sibling outbound auth timed out");
+            false
+        }
+    }
+}
+
+/// Post-auth loop for a sibling connection. Much simpler than `message_loop`:
+/// keep-alive ping/pong plus delivery of opaque sync frames to/from the
+/// `SiblingSyncListener`. Outgoing sync frames are pushed by
+/// `PeerNode::send_to_sibling` through `write_tx`, which is registered in
+/// `sibling_registry` under `remote_client_id`.
+async fn sibling_loop(
+    conn: Arc<AsyncConn>,
+    remote_client_id: u32,
+    write_tx: mpsc::UnboundedSender<Vec<u8>>,
+    write_rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    ctx: Arc<ConnContext>,
+) {
+    // Register so siblings can be reached by client_id. A second connection to
+    // the same sibling simply overwrites the sender (last writer wins); the
+    // older loop's cleanup is guarded by `same_channel` below.
+    ctx.sibling_registry.lock().unwrap().insert(remote_client_id, write_tx.clone());
+    // Remember the sibling's ephemeral key so we can open a blob stream to it.
+    let remote_eph: [u8; 32] = conn.public_key().try_into().unwrap_or([0u8; 32]);
+    if remote_eph != [0u8; 32] {
+        ctx.sibling_eph.lock().unwrap().insert(remote_client_id, remote_eph);
+    }
+    if let Some(l) = &ctx.sibling_listener {
+        l.on_sibling_connected(remote_client_id);
+    }
+
+    let (frame_tx, mut frame_rx) = mpsc::unbounded_channel::<IncomingFrame>();
+    tokio::spawn(reader_task(Arc::clone(&conn), frame_tx));
+    tokio::spawn(writer_task(Arc::clone(&conn), write_rx));
+
+    let mut last_activity = Instant::now();
+    let mut last_ping_sent: Option<Instant> = None;
+    let mut last_pong = Instant::now();
+
+    'main: loop {
+        let now = Instant::now();
+        if now.duration_since(last_activity) >= IDLE_TIMEOUT {
+            tracing::info!("Sibling {} idle timeout", remote_client_id);
+            break 'main;
+        }
+        if let Some(sent) = last_ping_sent {
+            if sent > last_pong && now.duration_since(sent) >= PING_TIMEOUT {
+                tracing::warn!("Sibling {} pong timeout", remote_client_id);
+                break 'main;
+            }
+        }
+        let ping_pending = last_ping_sent.map_or(false, |sent| last_pong < sent);
+        let next_wake = if ping_pending {
+            last_ping_sent.unwrap() + PING_TIMEOUT
+        } else {
+            last_ping_sent.map(|t| t + PING_INTERVAL).unwrap_or_else(|| now + PING_INTERVAL)
+        };
+        let until_ping = next_wake.saturating_duration_since(now);
+
+        tokio::select! {
+            frame = frame_rx.recv() => {
+                match frame {
+                    Some(IncomingFrame::Ping) => {
+                        if write_tx.send(build_pong_frame()).is_err() { break 'main; }
+                    }
+                    Some(IncomingFrame::Pong) => { last_pong = Instant::now(); }
+                    Some(IncomingFrame::Sync(payload)) => {
+                        last_activity = Instant::now();
+                        if let Some(l) = &ctx.sibling_listener {
+                            l.on_sibling_sync(remote_client_id, payload);
+                        }
+                    }
+                    Some(_) => { last_activity = Instant::now(); }
+                    None => break 'main,
+                }
+            }
+
+            _ = tokio::time::sleep(until_ping) => {
+                let answered = last_ping_sent.map_or(true, |sent| last_pong >= sent);
+                if answered {
+                    if write_tx.send(build_ping_frame()).is_err() { break 'main; }
+                    last_ping_sent = Some(Instant::now());
+                }
+            }
+        }
+    }
+
+    conn.close().await;
+
+    // Only drop the registry entry (and fire disconnected) if it still points
+    // at THIS connection — a newer connection may have replaced us.
+    let was_current = {
+        let mut map = ctx.sibling_registry.lock().unwrap();
+        if map.get(&remote_client_id).map_or(false, |tx| tx.same_channel(&write_tx)) {
+            map.remove(&remote_client_id);
+            true
+        } else {
+            false
+        }
+    };
+    if was_current {
+        // Drop the eph entry too, but only if it still points at this
+        // connection's key (a newer connection may have replaced it).
+        let mut ephs = ctx.sibling_eph.lock().unwrap();
+        if ephs.get(&remote_client_id) == Some(&remote_eph) {
+            ephs.remove(&remote_client_id);
+        }
+        drop(ephs);
+        if let Some(l) = &ctx.sibling_listener {
+            l.on_sibling_disconnected(remote_client_id);
+        }
+    }
+}
+
 // ── Auth handshakes ───────────────────────────────────────────────────────────
 
 /// Inbound mutual auth handshake.  Returns the contact's public key.
@@ -228,7 +391,7 @@ pub async fn run_outbound(conn: Arc<AsyncConn>, contact_key: [u8; 32], ctx: Arc<
 /// Flow (inbound perspective):
 ///   recv Hello  → send Challenge  → recv ChallengeAnswer → verify → send OK
 ///   recv Challenge2 → sign → send ChallengeAnswer2 → recv OK
-async fn auth_inbound(conn: &AsyncConn, ctx: &ConnContext) -> Result<[u8; 32], MimirError> {
+async fn auth_inbound(conn: &AsyncConn, ctx: &ConnContext) -> Result<([u8; 32], i32), MimirError> {
     // Step 1: receive Hello
     let header = read_header(conn).await?;
     if header.msg_type != MSG_TYPE_HELLO {
@@ -281,7 +444,7 @@ async fn auth_inbound(conn: &AsyncConn, ctx: &ConnContext) -> Result<[u8; 32], M
     }
     read_ok(conn).await?; // consume the id field
 
-    Ok(hello.pubkey)
+    Ok((hello.pubkey, hello.client_id))
 }
 
 /// Outbound mutual auth handshake.
@@ -706,6 +869,12 @@ async fn handle_incoming(
             ctx.event_cb.on_call_packet(contact_key.to_vec(), data);
         }
 
+        IncomingFrame::Sync(_) => {
+            // Sync frames only flow on sibling connections, which run their own
+            // loop. Receiving one on a contact connection is unexpected — ignore.
+            tracing::debug!("Ignoring SYNC frame on contact connection {}", hex::encode(contact_key));
+        }
+
         IncomingFrame::Unknown(msg_type, size) => {
             tracing::debug!("Unknown message type {} ({} bytes) from {}", msg_type, size, hex::encode(contact_key));
         }
@@ -843,6 +1012,8 @@ pub enum IncomingFrame {
     ContactResponse(bool),
     FileRequest(super::protocol::FileRequest),
     Ok(i64),
+    /// Sibling-sync payload (only meaningful on a sibling connection).
+    Sync(Vec<u8>),
     Unknown(i32, i64),
 }
 
@@ -892,6 +1063,11 @@ async fn read_one_frame(conn: &AsyncConn) -> Result<IncomingFrame, MimirError> {
         MSG_TYPE_OK => {
             let id = read_ok(conn).await?;
             IncomingFrame::Ok(id)
+        }
+
+        MSG_TYPE_SYNC => {
+            let payload = read_sync(conn).await?;
+            IncomingFrame::Sync(payload)
         }
 
         MSG_TYPE_CALL_OFFER => {

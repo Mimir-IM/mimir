@@ -60,13 +60,17 @@ impl PeerEventListener for InternalPeerHandler {
                 let stored = self.inner.storage.get_message(message_id);
                 let contact_id = stored.as_ref().map(|m| m.contact_id).unwrap_or(0);
                 self.inner.listener().on_message_received(contact_id, message_id, msg_type, reply_to);
-                // An attachment message carries only metadata; fetch the bytes
-                // now if the user's size cap allows, so images, voice and video
-                // messages are ready to play without a tap.
-                if let Some(data) = stored.as_ref().and_then(|m| m.data.as_ref()) {
-                    super::auto_download::maybe_download_p2p(
-                        &self.inner, &pubkey, guid, msg_type, data,
-                    );
+                // Mirror this inbound message to our other clients (siblings).
+                if let Some(m) = stored {
+                    // An attachment message carries only metadata; fetch the
+                    // bytes now if the user's size cap allows, so images, voice
+                    // and video messages are ready to play without a tap.
+                    if let Some(data) = &m.data {
+                        super::auto_download::maybe_download_p2p(
+                            &self.inner, &pubkey, guid, msg_type, data,
+                        );
+                    }
+                    super::sibling_sync::forward_message(&self.inner, &pubkey, &m);
                 }
             }
             Err(e) => error!("Failed to store P2P message: {e}"),
@@ -75,7 +79,9 @@ impl PeerEventListener for InternalPeerHandler {
 
     fn on_message_delivered(&self, pubkey: Vec<u8>, guid: i64) {
         let _ = self.inner.storage.set_message_delivered(pubkey.clone(), guid, true);
-        self.inner.listener().on_message_delivered(pubkey, guid);
+        self.inner.listener().on_message_delivered(pubkey.clone(), guid);
+        // Mirror the delivery confirmation to our other clients (siblings).
+        super::sibling_sync::forward_delivered(&self.inner, &pubkey, guid);
     }
 
     fn on_incoming_call(&self, pubkey: Vec<u8>) {

@@ -33,6 +33,19 @@ pub trait AppEventListener: Send + Sync {
     // `is_group` selects the meaning of `target_id`: contact_id for P2P,
     // chat_id for groups. `message_id` is the local DB row id.
     fn on_outgoing_message_stored(&self, is_group: bool, target_id: i64, message_id: i64);
+
+    /// A sibling (another of our own clients) synced read/delivered state for a
+    /// 1:1 conversation. The relevant rows are already updated in storage; the
+    /// UI should re-query this conversation (unread count, message ticks).
+    /// Newly-synced *messages* still arrive via `on_message_received` /
+    /// `on_outgoing_message_stored`; this fires for flag-only changes.
+    fn on_messages_synced(&self, contact_id: i64);
+    /// A sibling synced a draft for a chat. The `drafts` row is already updated
+    /// in storage; the UI should refresh that chat's draft preview (and, if the
+    /// chat is open with an empty composer, may restore the text). `chat_type`
+    /// is 0 for a contact chat (`chat_id` = local contact id, or -100 for Saved
+    /// Messages) and 1 for a group chat (`chat_id` = group chat id).
+    fn on_draft_synced(&self, chat_type: i32, chat_id: i64);
     fn on_group_chat_status(&self, chat_id: i64, status: String);
     fn on_group_invite_received(&self, invite_id: i64, chat_id: i64, from_pubkey: Vec<u8>);
     fn on_group_members_changed(&self, chat_id: i64);

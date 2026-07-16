@@ -31,6 +31,10 @@ pub struct AppConfig {
     pub auto_download_groups: i64,
     /// Enable multicast local peer discovery.
     pub multicast_enabled: bool,
+    /// This device's announce priority among our own clients (siblings).
+    /// Higher = preferred: a contact resolving our identity connects to the
+    /// highest-priority reachable device first. Announced to the trackers.
+    pub priority: u8,
     /// Absolute path to the directory holding on-disk message attachments
     /// (images, files, voice). Both outgoing attachment storage and the
     /// `InfoProvider.get_files_dir()` callback used for incoming P2P
@@ -68,6 +72,7 @@ pub fn default_config() -> AppConfig {
         auto_download_others: 0,
         auto_download_groups: 5 * 1024 * 1024, // 5 MB
         multicast_enabled: false,
+        priority: 1,
         attachments_dir: String::new(),
     }
 }
@@ -100,6 +105,7 @@ pub fn save_config(data_dir: String, config: AppConfig) -> Result<(), MimirError
         "auto_download_others": config.auto_download_others,
         "auto_download_groups": config.auto_download_groups,
         "multicast_enabled": config.multicast_enabled,
+        "priority": config.priority,
         "attachments_dir": config.attachments_dir,
     });
     let s = serde_json::to_string_pretty(&json)
@@ -131,6 +137,7 @@ fn parse_config(v: &serde_json::Value) -> AppConfig {
         auto_download_others: v["auto_download_others"].as_i64().unwrap_or(def.auto_download_others),
         auto_download_groups: v["auto_download_groups"].as_i64().unwrap_or(def.auto_download_groups),
         multicast_enabled: v["multicast_enabled"].as_bool().unwrap_or(def.multicast_enabled),
+        priority: v["priority"].as_u64().unwrap_or(def.priority as u64) as u8,
         attachments_dir: v["attachments_dir"].as_str().unwrap_or(&def.attachments_dir).to_string(),
     }
 }

@@ -102,6 +102,10 @@ impl MimirApp {
                 send_time, 0, msg_type, data,
             )?;
             self.inner.listener().on_outgoing_message_stored(false, SAVED_MESSAGES_CONTACT_ID, local_id);
+            // Mirror this note to our other clients (siblings).
+            if let Some(m) = self.inner.storage.get_message(local_id) {
+                super::sibling_sync::forward_note(&self.inner, &m);
+            }
             return Ok(local_id);
         }
 
@@ -114,6 +118,11 @@ impl MimirApp {
         )?;
         let contact_id = self.inner.storage.get_contact_id(pubkey.clone());
         self.inner.listener().on_outgoing_message_stored(false, contact_id, local_id);
+
+        // Mirror this outgoing message to our other clients (siblings).
+        if let Some(m) = self.inner.storage.get_message(local_id) {
+            super::sibling_sync::forward_message(&self.inner, &pubkey, &m);
+        }
 
         // Phase 2: dispatch. peer.send_message doesn't double-store.
         if let Some(peer) = self.inner.peer() {

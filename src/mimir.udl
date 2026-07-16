@@ -187,6 +187,7 @@ dictionary AppConfig {
     i64  auto_download_others;
     i64  auto_download_groups;
     boolean multicast_enabled;
+    u8   priority;
     string attachments_dir;
 };
 
@@ -374,6 +375,16 @@ callback interface AppEventListener {
     /// render the row immediately in a "sending…" state. For P2P, target_id
     /// is contact_id; for group, it's chat_id.
     void on_outgoing_message_stored(boolean is_group, i64 target_id, i64 message_id);
+
+    /// A sibling (another of our own clients) synced read/delivered state for a
+    /// 1:1 conversation. Rows are already updated in storage; re-query this
+    /// conversation's unread count / message ticks. Newly-synced messages still
+    /// arrive via on_message_received / on_outgoing_message_stored.
+    void on_messages_synced(i64 contact_id);
+    /// A sibling synced a draft for a chat. The drafts row is already updated in
+    /// storage; refresh that chat's draft preview. chat_type 0 = contact chat
+    /// (chat_id = local contact id, or -100 for Saved Messages), 1 = group chat.
+    void on_draft_synced(i32 chat_type, i64 chat_id);
     void on_group_chat_status(i64 chat_id, string status);
     void on_group_invite_received(i64 invite_id, i64 chat_id, bytes from_pubkey);
     void on_group_members_changed(i64 chat_id);
@@ -449,6 +460,12 @@ interface MimirApp {
     [Throws=MimirError] void request_file(bytes pubkey, i64 guid, string name, string hash, i64 size);
     [Throws=MimirError] void download_group_file(i64 chat_id, i64 guid, string dest_path);
 
+    /// Request a 1:1 message's file attachment from our other devices (siblings)
+    /// when its bytes aren't on this device yet (e.g. a large file above the
+    /// eager sibling-sync cap). Bytes arrive asynchronously; on_messages_synced
+    /// fires when they land so the UI can re-check and open the file.
+    [Throws=MimirError] void download_sibling_file(i64 contact_id, i64 guid);
+
     // High-level send helpers that absorb attachment preparation (file copy,
     // hash, JSON metadata, group file-server upload) so clients stay thin.
     [Throws=MimirError] i64 send_contact_message(bytes pubkey, i64 reply_to, string text, AttachmentSpec? attachment);
@@ -483,6 +500,12 @@ interface MimirApp {
 
     // Account (storage-backed)
     StoredAccount? get_account(i32 id);
+
+    /// Assign a fresh, unique client_id. Call after restoring a backup onto a
+    /// second device that will run alongside the original (a sibling) so the
+    /// two don't collide on the cloned id. Storage-only; takes effect next start.
+    [Throws=MimirError]
+    void regenerate_client_id();
     [Throws=MimirError] void update_account_name(i32 id, string name);
     [Throws=MimirError] void update_account_info(i32 id, string info);
     [Throws=MimirError] string update_account_avatar(i32 id, bytes avatar_bytes);
@@ -631,6 +654,11 @@ interface MimirApp {
     void retry_peers_now();
     string get_peers_json();
     void announce_to_trackers();
+
+    /// Set this device's announce priority among our own clients (siblings)
+    /// and immediately re-announce. Higher = preferred when a contact picks
+    /// which of our devices to message.
+    void set_priority(u8 priority);
     void set_ygg_peers(sequence<string> peers);
     YggPeerInfo wait_for_peer_info(u64 timeout_ms);
 };

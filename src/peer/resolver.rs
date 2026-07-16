@@ -26,7 +26,7 @@
 //!               TAG_NODE_PUB, TAG_SIGNATURE, TAG_PRIORITY, TAG_CLIENT_ID, TAG_EXPIRES_MS)
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -80,12 +80,25 @@ pub struct CachedContact {
     pub expires_at: Instant,
 }
 
+/// One of our own clients (a sibling), as returned by [`Resolver::query_siblings`].
+pub struct SiblingRecord {
+    pub addr: [u8; 32],
+    pub client_id: u32,
+    pub priority: u8,
+}
+
 // ── Resolver ──────────────────────────────────────────────────────────────────
 
 pub struct Resolver {
     node:       Arc<AsyncNode>,
     signing_key: Arc<SigningKey>,
     our_addr: [u8; 32],
+    /// This device's stable id among our own clients (siblings). Announced so
+    /// the trackers keep one record per device rather than collapsing them.
+    client_id:  u32,
+    /// This device's announce priority (higher = preferred). Settable at
+    /// runtime via [`Resolver::set_priority`]; re-announced by the caller.
+    priority:   AtomicU8,
     /// Tracker list (immutable after construction).
     trackers:   Vec<TrackerEntry>,
     /// permanent_pubkey → list of unexpired ephemeral addresses
@@ -103,6 +116,8 @@ impl Resolver {
         node: Arc<AsyncNode>,
         signing_key: Arc<SigningKey>,
         our_addr: [u8; 32],
+        client_id: u32,
+        priority: u8,
         tracker_strs: &[String],
     ) -> Self {
         let trackers = tracker_strs.iter().filter_map(|s| parse_tracker(s)).collect();
@@ -110,10 +125,18 @@ impl Resolver {
             node,
             signing_key,
             our_addr,
+            client_id,
+            priority: AtomicU8::new(priority),
             trackers,
             cache:     Mutex::new(HashMap::new()),
             recv_lock: tokio::sync::Mutex::new(()),
         }
+    }
+
+    /// Update this device's announce priority. The caller should trigger a
+    /// re-announce afterwards so the new value reaches the trackers promptly.
+    pub fn set_priority(&self, priority: u8) {
+        self.priority.store(priority, Ordering::Relaxed);
     }
 
     // ── Public API ────────────────────────────────────────────────────────────
@@ -185,6 +208,39 @@ impl Resolver {
         }
     }
 
+    /// Query a tracker for OUR OWN identity key and return the records for our
+    /// other clients (siblings), excluding this device (filtered by both
+    /// ephemeral address and client_id). Used to discover and maintain
+    /// connections to our own devices.
+    pub async fn query_siblings(&self) -> Vec<SiblingRecord> {
+        if self.trackers.is_empty() {
+            return vec![];
+        }
+
+        // Serialise datagram operations globally (shared with query/announce).
+        let _lock = self.recv_lock.lock().await;
+
+        let idx = match self.pick_tracker().await {
+            Some(i) => i,
+            None => return vec![],
+        };
+
+        let our_pubkey = self.signing_key.verifying_key().to_bytes();
+        match self.get_addrs_from(&self.trackers[idx], &our_pubkey).await {
+            Ok(contacts) => contacts
+                .into_iter()
+                .filter(|c| c.addr != self.our_addr && c.client_id != self.client_id)
+                .map(|c| SiblingRecord { addr: c.addr, client_id: c.client_id, priority: c.priority })
+                .collect(),
+            Err(e) => {
+                tracing::warn!(
+                    "resolver: query_siblings failed: {e}",
+                );
+                vec![]
+            }
+        }
+    }
+
     /// Announce our current ephemeral address (= `our_pubkey`) to a tracker.
     ///
     /// Pings trackers to find a live one (priming the route), then announces
@@ -216,8 +272,8 @@ impl Resolver {
         write_tlv(&mut tlv_payload, TAG_USER_PUB,  &public_key);
         write_tlv(&mut tlv_payload, TAG_NODE_PUB,  &our_addr);
         write_tlv(&mut tlv_payload, TAG_SIGNATURE, &sig);
-        write_tlv_u8(&mut tlv_payload, TAG_PRIORITY, 1);
-        write_tlv_u32(&mut tlv_payload, TAG_CLIENT_ID, 1);
+        write_tlv_u8(&mut tlv_payload, TAG_PRIORITY, self.priority.load(Ordering::Relaxed));
+        write_tlv_u32(&mut tlv_payload, TAG_CLIENT_ID, self.client_id);
 
         let mut frame = Vec::with_capacity(1 + 4 + 1 + tlv_payload.len());
         frame.push(VERSION);
@@ -512,7 +568,7 @@ mod tests {
                 .expect("AsyncNode::new_with_key failed"),
         );
         let eph_addr: [u8; 32] = node.public_key().try_into().unwrap();
-        Resolver::new(node, Arc::new(sk), eph_addr, &[])
+        Resolver::new(node, Arc::new(sk), eph_addr, 1, 1, &[])
     }
 
     // ── parse_tracker ─────────────────────────────────────────────────────────
