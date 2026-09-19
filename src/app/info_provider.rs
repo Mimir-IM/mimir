@@ -53,17 +53,47 @@ impl InfoProvider for InternalInfoProvider {
     }
 
     fn get_contact_flags(&self, pubkey: Vec<u8>) -> i32 {
-        let raw = self.inner.storage.get_contact_flags(pubkey);
-        // Apply user policy: when "accept messages from contacts only" is
-        // on, treat strangers as blocked so the network layer drops their
-        // contact requests / messages / info / calls uniformly. Blocked
-        // (-1) and accepted contacts (1) pass through unchanged.
-        if raw == 0
-            && self.inner.accept_only_from_contacts.load(std::sync::atomic::Ordering::Relaxed)
-        {
-            -1
-        } else {
-            raw
+        // Report the stored permission as-is: -1 explicitly blocked,
+        // 0 stranger, 1 contact.
+        //
+        // The "accept messages from contacts only" policy is deliberately NOT
+        // applied here. It used to map strangers (0) to -1, which reads as
+        // "block everything" — but the message / info / call / file gates all
+        // test `<= 0`, so 0 already blocks them. The only gate that
+        // distinguishes the two is the contact-request one (`< 0`), so the
+        // mapping's sole effect was to silently drop contact requests, leaving
+        // the user unaddable by anyone. That contradicts the setting's own
+        // description ("Choose who can send you messages") and is not what a
+        // message-acceptance policy should do.
+        //
+        // An explicit block (-1) still stops contact requests, which is the
+        // intended way to shut a specific peer out.
+        self.inner.storage.get_contact_flags(pubkey)
+    }
+
+    fn allow_contact_request(&self, pubkey: Vec<u8>) -> bool {
+        match self.inner.storage.get_contact_flags(pubkey) {
+            // Explicitly blocked — never, regardless of the policy.
+            f if f < 0 => false,
+            // Already a contact: their request is the auto-accept handshake
+            // (both sides added each other), so it must always get through.
+            f if f > 0 => true,
+            // A stranger: this is exactly what the user's "who can send you
+            // contact requests" preference governs.
+            _ => !self.inner.block_stranger_contact_requests
+                .load(std::sync::atomic::Ordering::Relaxed),
         }
+    }
+
+    fn get_pending_contact_request(&self, pubkey: Vec<u8>) -> Option<String> {
+        self.inner.storage.get_pending_outgoing_request(pubkey)
+    }
+
+    fn get_pending_invite_notices(&self, pubkey: Vec<u8>) -> Vec<Vec<u8>> {
+        self.inner.storage.get_pending_invite_notices(pubkey)
+    }
+
+    fn clear_invite_notice(&self, pubkey: Vec<u8>, mediator_pubkey: Vec<u8>) {
+        self.inner.storage.clear_invite_notice(pubkey, mediator_pubkey);
     }
 }

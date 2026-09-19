@@ -28,6 +28,23 @@ impl MimirStorage {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)",
             rusqlite::params![chat_id, name, description, avatar_path, mediator_pubkey, owner_pubkey, shared_key, now],
         ).map_err(|e| MimirError::Io(format!("save_group_chat: {e}")))?;
+
+        // A chat existing on a mediator is what makes it "ours", so register it
+        // here rather than in each caller. Inlined instead of calling
+        // `add_mediator` because that would re-lock the connection we hold.
+        // OR IGNORE keeps any name the user already gave it.
+        if mediator_pubkey.len() == 32 {
+            conn.execute(
+                "INSERT OR IGNORE INTO mediators (pubkey, name, added_at, is_default) VALUES (?1, '', ?2, 0)",
+                rusqlite::params![mediator_pubkey, now],
+            ).map_err(|e| MimirError::Io(format!("register mediator: {e}")))?;
+            conn.execute(
+                "UPDATE mediators SET is_default = 1
+                 WHERE pubkey = ?1
+                   AND NOT EXISTS (SELECT 1 FROM mediators WHERE is_default = 1)",
+                rusqlite::params![mediator_pubkey],
+            ).map_err(|e| MimirError::Io(format!("register mediator default: {e}")))?;
+        }
         Ok(())
     }
 
@@ -183,10 +200,15 @@ impl MimirStorage {
         Ok(())
     }
 
+    /// Every registered mediator, whether or not it currently hosts a chat.
+    ///
+    /// Reads `mediators` rather than `group_chats`: a mediator the user added
+    /// by hand, or learned about from an invite, must still be dialed at
+    /// startup before any chat on it exists.
     pub fn get_known_mediators(&self) -> Vec<Vec<u8>> {
         let conn = self.db();
         let mut stmt = match conn.prepare(
-            "SELECT DISTINCT mediator_pubkey FROM group_chats"
+            "SELECT pubkey FROM mediators ORDER BY is_default DESC, added_at, pubkey"
         ) {
             Ok(s) => s,
             Err(_) => return vec![],

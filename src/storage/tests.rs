@@ -702,4 +702,140 @@ mod tests {
         assert_eq!(n, 2);
         assert_eq!(s.get_group_unseen_reactions_count(chat_id), 0);
     }
+
+    // ── Mediators ────────────────────────────────────────────────────────────
+
+    #[test]
+    fn first_mediator_becomes_default_and_name_survives_reseed() {
+        let (s, _d) = temp_storage();
+        assert!(s.get_default_mediator().is_none());
+
+        s.add_mediator(fake_pubkey(0xE0), "Family".into()).unwrap();
+        s.add_mediator(fake_pubkey(0xE1), "".into()).unwrap();
+
+        // First registration wins the default flag; the second does not steal it.
+        assert_eq!(s.get_default_mediator().unwrap(), fake_pubkey(0xE0));
+
+        // Startup re-seeding passes an empty name — it must not wipe the label.
+        s.add_mediator(fake_pubkey(0xE0), "".into()).unwrap();
+        let meds = s.get_mediators();
+        assert_eq!(meds.len(), 2);
+        assert_eq!(meds[0].pubkey, fake_pubkey(0xE0)); // default sorts first
+        assert_eq!(meds[0].name, "Family");
+        assert!(meds[0].is_default);
+        assert!(!meds[1].is_default);
+    }
+
+    #[test]
+    fn set_default_moves_the_flag_and_rejects_unknown() {
+        let (s, _d) = temp_storage();
+        s.add_mediator(fake_pubkey(0xE0), "A".into()).unwrap();
+        s.add_mediator(fake_pubkey(0xE1), "B".into()).unwrap();
+
+        s.set_default_mediator(fake_pubkey(0xE1)).unwrap();
+        assert_eq!(s.get_default_mediator().unwrap(), fake_pubkey(0xE1));
+        assert_eq!(s.get_mediators().iter().filter(|m| m.is_default).count(), 1);
+
+        assert!(s.set_default_mediator(fake_pubkey(0xEE)).is_err());
+    }
+
+    #[test]
+    fn saving_a_chat_registers_its_mediator() {
+        let (s, _d) = temp_storage();
+        s.save_group_chat(
+            9001, "G".into(), "".into(), None,
+            fake_pubkey(0xF0), fake_pubkey(0xF1), vec![0; 32],
+        ).unwrap();
+        let meds = s.get_mediators();
+        assert_eq!(meds.len(), 1);
+        assert_eq!(meds[0].pubkey, fake_pubkey(0xF0));
+        assert_eq!(meds[0].chat_count, 1);
+        assert!(meds[0].is_default);
+    }
+
+    #[test]
+    fn delete_mediator_is_refused_while_chats_exist_then_promotes_default() {
+        let (s, _d) = temp_storage();
+        s.save_group_chat(
+            9002, "G".into(), "".into(), None,
+            fake_pubkey(0xF0), fake_pubkey(0xF1), vec![0; 32],
+        ).unwrap();
+        s.add_mediator(fake_pubkey(0xF5), "spare".into()).unwrap();
+
+        // 0xF0 hosts a chat and is the default — removal must be refused.
+        assert!(s.delete_mediator(fake_pubkey(0xF0)).is_err());
+        assert_eq!(s.get_mediators().len(), 2);
+
+        // Once the chat is gone the mediator can go, and the spare inherits
+        // the default flag rather than leaving new chats homeless.
+        s.delete_group_chat(9002).unwrap();
+        s.delete_mediator(fake_pubkey(0xF0)).unwrap();
+        let meds = s.get_mediators();
+        assert_eq!(meds.len(), 1);
+        assert_eq!(meds[0].pubkey, fake_pubkey(0xF5));
+        assert!(meds[0].is_default);
+    }
+
+    #[test]
+    fn invite_notice_queue_survives_until_cleared() {
+        let (s, _d) = temp_storage();
+        let bob = fake_pubkey(0xB0);
+        let m1 = fake_pubkey(0xE0);
+        let m2 = fake_pubkey(0xE1);
+
+        s.queue_invite_notice(bob.clone(), m1.clone()).unwrap();
+        s.queue_invite_notice(bob.clone(), m2.clone()).unwrap();
+        // Re-queuing the same pair refreshes rather than duplicating.
+        s.queue_invite_notice(bob.clone(), m1.clone()).unwrap();
+        assert_eq!(s.get_pending_invite_notices(bob.clone()).len(), 2);
+        assert_eq!(s.get_contacts_with_pending_notices(), vec![bob.clone()]);
+
+        s.clear_invite_notice(bob.clone(), m1);
+        assert_eq!(s.get_pending_invite_notices(bob.clone()), vec![m2.clone()]);
+        s.clear_invite_notice(bob.clone(), m2);
+        assert!(s.get_pending_invite_notices(bob).is_empty());
+        assert!(s.get_contacts_with_pending_notices().is_empty());
+    }
+
+    #[test]
+    fn mediator_invitation_dedupes_by_mediator() {
+        let (s, _d) = temp_storage();
+        let mediator = fake_pubkey(0xE0);
+
+        s.add_mediator_invitation(mediator.clone(), fake_pubkey(0xA1)).unwrap();
+        // A second contact pointing at the same server is one decision, and
+        // the latest inviter is the one worth showing.
+        s.add_mediator_invitation(mediator.clone(), fake_pubkey(0xA2)).unwrap();
+
+        let invitations = s.get_mediator_invitations();
+        assert_eq!(invitations.len(), 1);
+        assert_eq!(invitations[0].mediator_pubkey, mediator);
+        assert_eq!(invitations[0].from_pubkey, fake_pubkey(0xA2));
+
+        s.delete_mediator_invitation(mediator).unwrap();
+        assert!(s.get_mediator_invitations().is_empty());
+    }
+
+    #[test]
+    fn deleting_a_mediator_survives_config_reseeding() {
+        let (s, _d) = temp_storage();
+        let builtin = fake_pubkey(0xD0);
+
+        // First launch: config default gets seeded.
+        s.seed_mediator(builtin.clone()).unwrap();
+        assert_eq!(s.get_mediators().len(), 1);
+
+        // User removes it, then the app restarts and seeds again.
+        s.delete_mediator(builtin.clone()).unwrap();
+        s.seed_mediator(builtin.clone()).unwrap();
+        assert!(s.get_mediators().is_empty(), "removal must not be undone by seeding");
+
+        // Adding it back by hand is explicit, so it sticks — including across
+        // another round of seeding.
+        s.add_mediator(builtin.clone(), "Mimir".into()).unwrap();
+        s.seed_mediator(builtin.clone()).unwrap();
+        let meds = s.get_mediators();
+        assert_eq!(meds.len(), 1);
+        assert_eq!(meds[0].name, "Mimir");
+    }
 }

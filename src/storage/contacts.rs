@@ -141,13 +141,18 @@ impl MimirStorage {
     pub fn remove_contact(&self, id: i64) -> Result<RemovedContact, MimirError> {
         let conn = self.db();
 
-        // Harvest the avatar path BEFORE any DELETEs so the row is still
-        // there to read.
+        // Harvest the avatar path and pubkey BEFORE any DELETEs so the row is
+        // still there to read.
         let avatar: Option<String> = conn.query_row(
             "SELECT avatar FROM contacts WHERE id = ?1",
             [id],
             |row| row.get::<_, String>(0),
         ).ok().filter(|s| !s.is_empty());
+        let pubkey: Option<Vec<u8>> = conn.query_row(
+            "SELECT pubkey FROM contacts WHERE id = ?1",
+            [id],
+            |row| row.get::<_, Vec<u8>>(0),
+        ).ok();
 
         // Collect attachment storage names from message data blobs.
         let mut attachments: Vec<String> = Vec::new();
@@ -174,6 +179,12 @@ impl MimirStorage {
                 .map_err(|e| MimirError::Io(format!("delete messages: {e}")))?;
             conn.execute("DELETE FROM contacts WHERE id = ?1", [id])
                 .map_err(|e| MimirError::Io(format!("delete contact: {e}")))?;
+            // Drop any request we still had queued for them, so re-adding the
+            // contact later doesn't inherit a stale pending/declined state.
+            if let Some(ref pk) = pubkey {
+                conn.execute("DELETE FROM outgoing_contact_requests WHERE pubkey = ?1", [pk])
+                    .map_err(|e| MimirError::Io(format!("delete outgoing request: {e}")))?;
+            }
             Ok(())
         })();
         match txn_result {

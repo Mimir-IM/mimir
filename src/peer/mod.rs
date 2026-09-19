@@ -130,6 +130,10 @@ impl PeerEventListener for EventWrapper {
         self.inner.on_contact_response(pubkey, accepted);
     }
 
+    fn on_group_invite_notice(&self, pubkey: Vec<u8>, mediator_pubkey: Vec<u8>) {
+        self.inner.on_group_invite_notice(pubkey, mediator_pubkey);
+    }
+
     fn on_tracker_announce(&self, ok: bool, ttl: i32) {
         self.inner.on_tracker_announce(ok, ttl);
     }
@@ -673,8 +677,20 @@ impl PeerNode {
                         let conn = Arc::new(conn);
                         if let Some(tx) = run_outbound(conn, key, ctx).await {
                             state.register_contact(key, tx);
+                            return; // authenticated — done
                         }
-                        return; // connected successfully
+                        // Transport came up but the handshake never completed.
+                        // On an overlay network that is exactly what a stale
+                        // ephemeral key looks like: connect() succeeds
+                        // optimistically and nobody answers. Treat the address
+                        // as dead and keep going — returning here would leave a
+                        // peer that restarted since we cached its address
+                        // unreachable until the cache expires.
+                        tracing::warn!(
+                            "connect_to_contact {}: eph {} connected but auth failed",
+                            hex::encode(&key[..4]),
+                            hex::encode(&eph_key[..4]),
+                        );
                     }
                     Err(e) => {
                         tracing::warn!(
@@ -709,8 +725,9 @@ impl PeerNode {
                             let conn = Arc::new(conn);
                             if let Some(tx) = run_outbound(conn, key, ctx).await {
                                 state.register_contact(key, tx);
+                                return;
                             }
-                            return;
+                            tracing::warn!("connect_to_contact {}: fresh eph {} connected but auth failed", hex::encode(&key[..4]), hex::encode(&eph_key[..4]));
                         }
                         Err(e) => {
                             tracing::warn!("connect_to_contact {}: fresh eph {} failed: {}", hex::encode(&key[..4]), hex::encode(&eph_key[..4]), e);
@@ -734,6 +751,14 @@ impl PeerNode {
     pub fn send_contact_response(&self, pubkey: Vec<u8>, accepted: bool) -> Result<(), MimirError> {
         let key = vec_to_key(&pubkey)?;
         self.state.send_cmd(&key, OutgoingCmd::ContactResponse { accepted })
+    }
+
+    /// Tell `pubkey` that a group invite is waiting for them on
+    /// `mediator_pubkey`. Fails if the peer is not currently connected — the
+    /// caller queues it so the on-connect flush retries.
+    pub fn send_group_invite_notice(&self, pubkey: Vec<u8>, mediator_pubkey: Vec<u8>) -> Result<(), MimirError> {
+        let key = vec_to_key(&pubkey)?;
+        self.state.send_cmd(&key, OutgoingCmd::GroupInviteNotice { mediator_pubkey })
     }
 
     /// Request a file from a connected contact.

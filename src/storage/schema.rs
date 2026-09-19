@@ -140,6 +140,17 @@ pub fn create_schema(conn: &Connection) -> Result<(), MimirError> {
             time        INTEGER NOT NULL
         );
 
+        -- Contact requests WE sent, awaiting an answer. Queued here by
+        -- send_contact_request so the request survives the peer being
+        -- offline: the connection flushes it on connect. Row is deleted
+        -- once accepted, so 'no row' means an established contact.
+        CREATE TABLE IF NOT EXISTS outgoing_contact_requests (
+            pubkey      BLOB    PRIMARY KEY,
+            message     TEXT    NOT NULL DEFAULT '',
+            time        INTEGER NOT NULL,
+            status      INTEGER NOT NULL DEFAULT 0  -- 0 = pending, 1 = declined
+        );
+
         CREATE TABLE IF NOT EXISTS drafts (
             chat_type   INTEGER NOT NULL,
             chat_id     INTEGER NOT NULL,
@@ -158,6 +169,41 @@ pub fn create_schema(conn: &Connection) -> Result<(), MimirError> {
         CREATE TABLE IF NOT EXISTS blocked_contacts (
             pubkey      BLOB    PRIMARY KEY
         );
+
+        CREATE TABLE IF NOT EXISTS mediators (
+            pubkey      BLOB    PRIMARY KEY,
+            name        TEXT    NOT NULL DEFAULT '',
+            added_at    INTEGER NOT NULL DEFAULT 0,
+            is_default  INTEGER NOT NULL DEFAULT 0
+        );
+
+        -- Mediators the user removed by hand. Startup seeding of
+        -- AppConfig::default_mediators skips these, so deleting a built-in
+        -- default sticks across restarts instead of coming straight back.
+        -- Explicitly adding a mediator clears its entry.
+        CREATE TABLE IF NOT EXISTS dismissed_mediators (
+            pubkey BLOB PRIMARY KEY
+        );
+
+        -- An incoming notice that a group invite is waiting on some mediator,
+        -- awaiting the user's decision to connect to that mediator. Keyed by
+        -- mediator: several contacts pointing at the same server is one
+        -- decision, not several.
+        CREATE TABLE IF NOT EXISTS mediator_invitations (
+            mediator_pubkey BLOB    PRIMARY KEY,
+            from_pubkey     BLOB    NOT NULL,
+            time            INTEGER NOT NULL
+        );
+
+        -- Outgoing notices we have not managed to deliver yet. Queued on
+        -- invite so an offline recipient still learns about the mediator when
+        -- they next connect.
+        CREATE TABLE IF NOT EXISTS outgoing_invite_notices (
+            pubkey          BLOB    NOT NULL,
+            mediator_pubkey BLOB    NOT NULL,
+            time            INTEGER NOT NULL,
+            PRIMARY KEY(pubkey, mediator_pubkey)
+        );
         "
     ).map_err(|e| MimirError::Io(format!("schema creation failed: {e}")))?;
 
@@ -170,6 +216,8 @@ pub fn create_schema(conn: &Connection) -> Result<(), MimirError> {
     // at most once per DB even after subsequent schema changes.
     fix_group_members_pubkey_to_blob(conn)?;
     fix_contact_requests_unique_pubkey(conn)?;
+
+    backfill_mediators(conn)?;
 
     conn.pragma_update(None, "user_version", SCHEMA_VERSION)
         .map_err(|e| MimirError::Io(format!("failed to set schema version: {e}")))?;
@@ -409,6 +457,26 @@ fn fix_contact_requests_unique_pubkey(conn: &Connection) -> Result<(), MimirErro
             Err(e)
         }
     }
+}
+
+/// Seed `mediators` from the mediators already referenced by group chats, and
+/// make sure exactly one row is flagged as the default for new chats.
+///
+/// Runs on every open rather than behind a fixup_version gate: both statements
+/// are idempotent, and running them unconditionally is self-healing — a chat
+/// joined on a previously-unknown mediator (via an invite) shows up in the
+/// list after the next restart even if nothing registered it explicitly.
+fn backfill_mediators(conn: &Connection) -> Result<(), MimirError> {
+    conn.execute_batch(
+        "INSERT OR IGNORE INTO mediators (pubkey, name, added_at, is_default)
+         SELECT DISTINCT mediator_pubkey, '', 0, 0 FROM group_chats
+         WHERE LENGTH(mediator_pubkey) = 32;
+
+         UPDATE mediators SET is_default = 1
+         WHERE pubkey = (SELECT pubkey FROM mediators ORDER BY added_at, pubkey LIMIT 1)
+           AND NOT EXISTS (SELECT 1 FROM mediators WHERE is_default = 1);"
+    ).map_err(|e| MimirError::Io(format!("backfill mediators: {e}")))?;
+    Ok(())
 }
 
 /// Persist the current applied fix-up generation. Backed by a `mimir_meta`

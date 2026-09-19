@@ -203,6 +203,65 @@ impl MimirStorage {
             .map_err(|e| MimirError::Io(format!("delete_contact_request: {e}")))?;
         Ok(())
     }
+
+    // ── Outgoing contact requests ────────────────────────────────────────────
+    //
+    // A request we sent that hasn't been accepted yet. Queued on send so it
+    // survives the peer being offline (the connection flushes it on connect),
+    // and so the UI can show the contact as "waiting" / "declined" instead of
+    // pretending it is an established contact.
+
+    /// Queue (or re-queue) an outgoing request to `pubkey`, resetting it to
+    /// pending. Re-sending after a decline clears the declined state.
+    pub fn add_outgoing_request(&self, pubkey: Vec<u8>, message: String) -> Result<(), MimirError> {
+        let conn = self.db();
+        conn.execute(
+            "INSERT INTO outgoing_contact_requests (pubkey, message, time, status)
+             VALUES (?1, ?2, ?3, 0)
+             ON CONFLICT(pubkey) DO UPDATE SET message = ?2, time = ?3, status = 0",
+            rusqlite::params![pubkey, message, now_ms()],
+        ).map_err(|e| MimirError::Io(format!("add_outgoing_request: {e}")))?;
+        Ok(())
+    }
+
+    /// 0 = none (normal contact), 1 = pending, 2 = declined.
+    pub fn get_outgoing_request_status(&self, pubkey: Vec<u8>) -> i32 {
+        let conn = self.db();
+        match conn.query_row(
+            "SELECT status FROM outgoing_contact_requests WHERE pubkey = ?1",
+            [&pubkey], |row| row.get::<_, i32>(0),
+        ) {
+            Ok(0) => 1,
+            Ok(_) => 2,
+            Err(_) => 0,
+        }
+    }
+
+    /// The queued message, but only while still pending — a declined request
+    /// must not be re-sent automatically on every reconnect.
+    pub fn get_pending_outgoing_request(&self, pubkey: Vec<u8>) -> Option<String> {
+        let conn = self.db();
+        conn.query_row(
+            "SELECT message FROM outgoing_contact_requests WHERE pubkey = ?1 AND status = 0",
+            [&pubkey], |row| row.get::<_, String>(0),
+        ).ok()
+    }
+
+    pub fn set_outgoing_request_declined(&self, pubkey: Vec<u8>) -> Result<(), MimirError> {
+        let conn = self.db();
+        conn.execute(
+            "UPDATE outgoing_contact_requests SET status = 1 WHERE pubkey = ?1",
+            [&pubkey],
+        ).map_err(|e| MimirError::Io(format!("set_outgoing_request_declined: {e}")))?;
+        Ok(())
+    }
+
+    pub fn clear_outgoing_request(&self, pubkey: Vec<u8>) -> Result<(), MimirError> {
+        let conn = self.db();
+        conn.execute("DELETE FROM outgoing_contact_requests WHERE pubkey = ?1", [&pubkey])
+            .map_err(|e| MimirError::Io(format!("clear_outgoing_request: {e}")))?;
+        Ok(())
+    }
 }
 
 fn now_ms() -> i64 {

@@ -36,6 +36,10 @@ pub const MSG_TYPE_FILE_RESPONSE: i32    = 4001;
 /// Sibling-sync frame: carries an opaque, length-prefixed app-level sync
 /// payload exchanged only between our own clients (same identity key).
 pub const MSG_TYPE_SYNC: i32             = 5000;
+/// Group-invite notice: "there is an invite waiting for you at this mediator".
+/// Payload is a TLV blob so later revisions can add fields without a second
+/// wire format — see `TAG_INV_*` below.
+pub const MSG_TYPE_GROUP_INVITE: i32     = 6000;
 pub const MSG_TYPE_OK: i32               = 32767;
 
 pub const PROTOCOL_VERSION: i32 = 1;
@@ -445,6 +449,48 @@ pub fn encode_sync(payload: &[u8]) -> Vec<u8> {
     buf
 }
 
+// ── Group invite notice ───────────────────────────────────────────────────────
+//
+// Tells a contact that a group invite is waiting for them on a mediator they
+// may not know about. It is a POINTER, not the invite: the mediator's own
+// invite record remains the authorization, and it pushes the real invite (with
+// chat name, avatar and the wrapped key) as soon as the recipient authenticates.
+// So the notice only has to carry the one thing the recipient cannot discover
+// on their own — which mediator to talk to.
+//
+// Tags 0x02..0x08 are reserved for the signed-token revision, which must carry
+// the chat metadata itself because it has no mediator-side invite row to read
+// it from. Parsing ignores unknown tags, so adding them is backward compatible.
+
+/// Mediator to connect to (32 bytes). The only tag the current revision sends.
+pub const TAG_INV_MEDIATOR_PUBKEY: u8 = 0x01;
+
+/// Read a MSG_TYPE_GROUP_INVITE payload (header consumed).
+///
+/// Returns the mediator pubkey. Unknown tags are ignored by `parse_tlvs`, so a
+/// notice from a newer client carrying token fields still yields its mediator.
+pub async fn read_group_invite_notice(conn: &AsyncConn) -> Result<Vec<u8>, MimirError> {
+    let payload = read_blob_i32(conn).await?;
+    let tlvs = crate::tlv::parse_tlvs(&payload)?;
+    let mpk = crate::tlv::TlvExt::get_bytes(&tlvs, TAG_INV_MEDIATOR_PUBKEY)?.to_vec();
+    if mpk.len() != 32 {
+        return Err(MimirError::Protocol("invite notice: mediator pubkey must be 32 bytes".into()));
+    }
+    Ok(mpk)
+}
+
+/// Encode a MSG_TYPE_GROUP_INVITE frame as `[len:4][tlv]`.
+pub fn encode_group_invite_notice(mediator_pubkey: &[u8]) -> Vec<u8> {
+    let mut tlv = Vec::new();
+    crate::tlv::write_tlv(&mut tlv, TAG_INV_MEDIATOR_PUBKEY, mediator_pubkey);
+    let payload_len = 4 + tlv.len();
+    let mut buf = Vec::with_capacity(16 + payload_len);
+    buf.extend_from_slice(&build_header(MSG_TYPE_GROUP_INVITE, payload_len as i64));
+    buf.extend_from_slice(&(tlv.len() as i32).to_be_bytes());
+    buf.extend_from_slice(&tlv);
+    buf
+}
+
 // ── Call messages ─────────────────────────────────────────────────────────────
 
 pub async fn read_call_offer(conn: &AsyncConn) -> Result<CallOffer, MimirError> {
@@ -609,6 +655,37 @@ pub fn encode_file_request(req: &FileRequest) -> Result<Vec<u8>, MimirError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invite_notice_frame_round_trips() {
+        let mpk = vec![0xAB; 32];
+        let frame = encode_group_invite_notice(&mpk);
+
+        // Header declares the right type, and its size covers [len:4][tlv].
+        assert_eq!(i32::from_be_bytes(frame[4..8].try_into().unwrap()), MSG_TYPE_GROUP_INVITE);
+        let declared = i64::from_be_bytes(frame[8..16].try_into().unwrap()) as usize;
+        assert_eq!(declared, frame.len() - 16);
+
+        // Body: [len:4][tlv], matching what read_blob_i32 consumes.
+        let blob_len = i32::from_be_bytes(frame[16..20].try_into().unwrap()) as usize;
+        assert_eq!(blob_len, frame.len() - 20);
+        let tlvs = crate::tlv::parse_tlvs(&frame[20..]).unwrap();
+        assert_eq!(crate::tlv::TlvExt::get_bytes(&tlvs, TAG_INV_MEDIATOR_PUBKEY).unwrap(), &mpk[..]);
+    }
+
+    #[test]
+    fn invite_notice_payload_ignores_unknown_tags() {
+        // A notice from a future client carrying token fields must still yield
+        // its mediator to a client that only knows tag 0x01.
+        let mpk = vec![0x11; 32];
+        let mut tlv = Vec::new();
+        crate::tlv::write_tlv(&mut tlv, TAG_INV_MEDIATOR_PUBKEY, &mpk);
+        crate::tlv::write_tlv(&mut tlv, 0x08, b"pretend-signed-token");
+        crate::tlv::write_tlv_str(&mut tlv, 0x04, "Family");
+
+        let tlvs = crate::tlv::parse_tlvs(&tlv).unwrap();
+        assert_eq!(crate::tlv::TlvExt::get_bytes(&tlvs, TAG_INV_MEDIATOR_PUBKEY).unwrap(), &mpk[..]);
+    }
 
     #[test]
     fn build_header_encodes_type_and_size() {

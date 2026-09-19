@@ -48,6 +48,11 @@ pub trait AppEventListener: Send + Sync {
     fn on_draft_synced(&self, chat_type: i32, chat_id: i64);
     fn on_group_chat_status(&self, chat_id: i64, status: String);
     fn on_group_invite_received(&self, invite_id: i64, chat_id: i64, from_pubkey: Vec<u8>);
+    /// A contact says a group invite is waiting for us on a mediator we do not
+    /// use yet. Connecting to an unknown server exposes our pubkey and address
+    /// to its operator, so this asks the user rather than acting: accept with
+    /// `accept_mediator_invitation`, dismiss with `decline_mediator_invitation`.
+    fn on_mediator_invitation(&self, from_pubkey: Vec<u8>, mediator_pubkey: Vec<u8>);
     fn on_group_members_changed(&self, chat_id: i64);
     fn on_group_member_online(&self, chat_id: i64, pubkey: Vec<u8>, online: bool);
 
@@ -106,13 +111,17 @@ pub(crate) struct AppInner {
     pub subscribed_chats: Mutex<HashSet<i64>>,
     /// Our public key (set once at construction).
     pub my_pubkey: Vec<u8>,
-    /// User policy: when `true`, contact requests + messages from anyone
-    /// who isn't in our `contacts` table are rejected at the gate (the
-    /// effective `get_contact_flags` returns -1 for strangers instead of
-    /// 0). Toggled by the Android "Accept messages from: contacts only"
-    /// preference; defaults to `false` (everyone can send a contact
-    /// request). Wrapped in an atomic so the FFI setter is lock-free.
-    pub accept_only_from_contacts: AtomicBool,
+    /// User policy from the Android "Who can send you contact requests"
+    /// preference: when `true`, requests from strangers are dropped and only
+    /// existing contacts can reach us. Defaults to `false` (= "everyone").
+    /// Consulted by `InfoProvider::allow_contact_request`. Wrapped in an
+    /// atomic so the FFI setter is lock-free.
+    ///
+    /// This deliberately does NOT touch `get_contact_flags`: messages, calls,
+    /// files and info requests from strangers are already refused there
+    /// (every gate tests `<= 0`), so folding the policy into the flags only
+    /// ever affected contact requests — the confusion this split resolves.
+    pub block_stranger_contact_requests: AtomicBool,
     /// Max attachment size (bytes) to fetch without asking the user, per
     /// source: a contact, a stranger, or a group chat. `0` = never,
     /// negative = always, positive = that many bytes — see

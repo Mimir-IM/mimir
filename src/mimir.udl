@@ -242,6 +242,24 @@ dictionary StoredMessage {
     bytes?  data;
 };
 
+/// A mediator the user has registered. `name` is a local label only — the
+/// mediator protocol carries no server name. `chat_count` is how many group
+/// chats live on it; deleting a mediator with chats is refused.
+dictionary StoredMediator {
+    bytes   pubkey;
+    string  name;
+    i64     added_at;
+    boolean is_default;
+    i32     chat_count;
+};
+
+/// A pending "there is a group invite for you on this mediator" notice.
+dictionary StoredMediatorInvitation {
+    bytes mediator_pubkey;
+    bytes from_pubkey;
+    i64   time;
+};
+
 dictionary StoredGroupChat {
     i64     chat_id;
     string  name;
@@ -387,6 +405,11 @@ callback interface AppEventListener {
     void on_draft_synced(i32 chat_type, i64 chat_id);
     void on_group_chat_status(i64 chat_id, string status);
     void on_group_invite_received(i64 invite_id, i64 chat_id, bytes from_pubkey);
+    /// A contact says a group invite is waiting for us on a mediator we do not
+    /// use yet. Connecting to an unknown server exposes our pubkey and address
+    /// to its operator, so ask the user: accept_mediator_invitation to connect,
+    /// decline_mediator_invitation to dismiss.
+    void on_mediator_invitation(bytes from_pubkey, bytes mediator_pubkey);
     void on_group_members_changed(i64 chat_id);
     void on_group_member_online(i64 chat_id, bytes pubkey, boolean online);
     /// Mutual authentication with a mediator succeeded. Fires regardless of
@@ -457,6 +480,8 @@ interface MimirApp {
     void disconnect_contact(bytes pubkey);
     [Throws=MimirError] void send_contact_request(bytes pubkey, string message);
     [Throws=MimirError] void send_contact_response(bytes pubkey, boolean accepted);
+    // 0 = none (established contact), 1 = pending, 2 = declined
+    i32 get_outgoing_request_status(bytes pubkey);
     [Throws=MimirError] void request_file(bytes pubkey, i64 guid, string name, string hash, i64 size);
     [Throws=MimirError] void download_group_file(i64 chat_id, i64 guid, string dest_path);
 
@@ -486,12 +511,20 @@ interface MimirApp {
     void leave_group_call();
 
     // Groups (network-side ops)
-    [Throws=MimirError] i64 create_group(string name, string description, bytes? avatar);
+    [Throws=MimirError] i64 create_group(bytes mediator_pubkey, string name, string description, bytes? avatar);
     [Throws=MimirError] i64 send_group_message(i64 chat_id, i64 guid, i64 reply_to, i64 send_time, i32 msg_type, bytes data);
     [Throws=MimirError] void delete_group_message(i64 chat_id, i64 guid);
     [Throws=MimirError] void subscribe_to_chat(i64 chat_id);
     [Throws=MimirError] void invite_to_group(i64 chat_id, bytes pubkey);
     [Throws=MimirError] void accept_group_invite(i64 invite_id);
+
+    // Mediator invitations: pending "an invite is waiting for you on this
+    // mediator" notices received over P2P from contacts. Accepting registers
+    // and dials the mediator, which then pushes the real invite through
+    // on_group_invite_received — it does not join a chat by itself.
+    sequence<StoredMediatorInvitation> get_mediator_invitations();
+    [Throws=MimirError] void accept_mediator_invitation(bytes mediator_pubkey);
+    [Throws=MimirError] void decline_mediator_invitation(bytes mediator_pubkey);
     [Throws=MimirError] void leave_group(i64 chat_id);
     [Throws=MimirError] void delete_group(i64 chat_id);
     [Throws=MimirError] void ban_member(i64 chat_id, bytes pubkey);
@@ -532,7 +565,7 @@ interface MimirApp {
 
     /// Set "accept messages from contacts only" policy. When true,
     /// strangers are treated as blocked at the gate. Default false.
-    void set_accept_only_from_contacts(boolean only_contacts);
+    void set_block_stranger_contact_requests(boolean block);
 
     /// Max attachment size (bytes) to fetch without asking the user, per
     /// source. 0 = never, -1 = always, positive = up to that many bytes.
@@ -581,6 +614,15 @@ interface MimirApp {
     [Throws=MimirError] void set_group_chat_muted(i64 chat_id, boolean muted);
     [Throws=MimirError] void set_group_chat_read_only(i64 chat_id, boolean read_only);
     sequence<bytes> get_known_mediators();
+
+    // Mediator registry. `add_mediator` also starts dialing the mediator, so
+    // the settings screen sees it connect without an app restart.
+    sequence<StoredMediator> get_mediators();
+    [Throws=MimirError] void add_mediator(bytes pubkey, string name);
+    [Throws=MimirError] void rename_mediator(bytes pubkey, string name);
+    [Throws=MimirError] void set_default_mediator(bytes pubkey);
+    bytes? get_default_mediator();
+    [Throws=MimirError] void delete_mediator(bytes pubkey);
     i64 get_max_server_msg_id(i64 chat_id);
     [Throws=MimirError] void reset_group_unread(i64 chat_id);
 

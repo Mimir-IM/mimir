@@ -15,6 +15,21 @@ pub trait InfoProvider: Send + Sync {
     /// 0 = unknown/stranger (only contact requests allowed),
     /// 1 = contact (full messaging allowed).
     fn get_contact_flags(&self, pubkey: Vec<u8>) -> i32;
+    /// Whether `pubkey` may send us a contact request. Kept separate from
+    /// `get_contact_flags` because it answers a different question: the flags
+    /// say what an established relationship permits, this says who is allowed
+    /// to ask for one in the first place.
+    fn allow_contact_request(&self, pubkey: Vec<u8>) -> bool;
+    /// Return the message of a contact request we queued for `pubkey` and that
+    /// is still awaiting an answer, else None. Called once per connection so a
+    /// request queued while the peer was offline gets delivered on connect.
+    fn get_pending_contact_request(&self, pubkey: Vec<u8>) -> Option<String>;
+    /// Mediator pubkeys for group-invite notices queued for `pubkey` and not
+    /// yet delivered. Called once per connection, mirroring
+    /// `get_pending_contact_request`.
+    fn get_pending_invite_notices(&self, pubkey: Vec<u8>) -> Vec<Vec<u8>>;
+    /// Drop a queued notice once it has been handed to the connection writer.
+    fn clear_invite_notice(&self, pubkey: Vec<u8>, mediator_pubkey: Vec<u8>);
 }
 
 /// Receives sibling-sync transport events. A "sibling" is another of our own
@@ -79,6 +94,9 @@ pub trait PeerEventListener: Send + Sync {
     fn on_contact_request(&self, pubkey: Vec<u8>, message: String, nickname: String, info: String, avatar: Option<Vec<u8>>);
     /// A contact response arrived (accepted or rejected).
     fn on_contact_response(&self, pubkey: Vec<u8>, accepted: bool);
+    /// A contact says a group invite is waiting for us on `mediator_pubkey`.
+    /// Only fires for established contacts.
+    fn on_group_invite_notice(&self, pubkey: Vec<u8>, mediator_pubkey: Vec<u8>);
     /// Tracker announce completed.
     /// `ok` = true if at least one tracker accepted the announce.
     /// `ttl` = TTL in seconds returned by the tracker (0 on failure).

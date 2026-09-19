@@ -83,7 +83,7 @@ impl MimirApp {
             call_client: OnceLock::new(),
             subscribed_chats: Mutex::new(HashSet::new()),
             my_pubkey: pubkey.clone(),
-            accept_only_from_contacts: std::sync::atomic::AtomicBool::new(false),
+            block_stranger_contact_requests: std::sync::atomic::AtomicBool::new(false),
             // Real caps are seeded from AppConfig in `start`; until then use the
             // same defaults, so a `set_auto_download` call before `start` reads
             // back consistently.
@@ -182,16 +182,19 @@ impl MimirApp {
         // Announce to trackers.
         peer_arc.announce_to_trackers();
 
-        // Connect to known + default mediators in background.  Default mediators
-        // from config are always dialed so the app stays reachable even when the
-        // user has no group chats yet (first launch, or after leaving all groups).
+        // Connect to every registered mediator in background.  Config-supplied
+        // defaults are registered first so the app stays reachable even when the
+        // user has no group chats yet (first launch, or after leaving all groups),
+        // and so they show up in the mediators settings screen.
         let inner2 = self.inner.clone();
         std::thread::spawn(move || {
-            let mut seen: HashSet<Vec<u8>> = HashSet::new();
-            let known = inner2.storage.get_known_mediators();
-            let defaults = inner2.config().default_mediators.clone();
-            for mpk in known.into_iter().chain(defaults.into_iter()) {
-                if !seen.insert(mpk.clone()) { continue; }
+            // `seed_mediator` leaves an existing user-set label alone and skips
+            // mediators the user has removed, so re-seeding on every start
+            // neither clobbers a name nor resurrects a deletion.
+            for mpk in inner2.config().default_mediators.clone() {
+                let _ = inner2.storage.seed_mediator(mpk);
+            }
+            for mpk in inner2.storage.get_known_mediators() {
                 if let Some(m) = inner2.mediator() {
                     let _ = m.connect_to_mediator(mpk);
                 }
@@ -307,11 +310,26 @@ impl MimirApp {
         }
     }
 
+    /// Send a contact request to `pubkey`, queueing it first so it is not lost
+    /// when the peer is offline or the connection is still being established.
+    /// The connection flushes the queue on connect, so the only thing that has
+    /// to happen here is: persist, then either send now (already connected) or
+    /// start dialling.
     pub fn send_contact_request(&self, pubkey: Vec<u8>, message: String) -> Result<(), MimirError> {
+        self.inner.storage.add_outgoing_request(pubkey.clone(), message.clone())?;
         if let Some(peer) = self.inner.peer() {
-            peer.send_contact_request(pubkey, message)?;
+            if peer.send_contact_request(pubkey.clone(), message).is_err() {
+                // Not connected yet — normal for a peer we've never talked to.
+                peer.connect_to_contact(pubkey)?;
+            }
         }
         Ok(())
+    }
+
+    /// State of a contact request we sent: 0 = none (established contact),
+    /// 1 = pending (awaiting an answer), 2 = declined.
+    pub fn get_outgoing_request_status(&self, pubkey: Vec<u8>) -> i32 {
+        self.inner.storage.get_outgoing_request_status(pubkey)
     }
 
     pub fn send_contact_response(&self, pubkey: Vec<u8>, accepted: bool) -> Result<(), MimirError> {
@@ -491,13 +509,19 @@ impl MimirApp {
 
     // ── Groups ───────────────────────────────────────────────────────────────
 
-    pub fn create_group(&self, name: String, description: String, avatar: Option<Vec<u8>>) -> Result<i64, MimirError> {
+    /// Create a group chat on `mediator_pubkey`.
+    ///
+    /// The caller chooses the mediator explicitly — typically
+    /// `get_default_mediator()`, but a UI may offer a per-chat picker. The
+    /// mediator is registered as a side effect, so a chat can be created on a
+    /// freshly-typed pubkey without a separate `add_mediator` call.
+    pub fn create_group(&self, mediator_pubkey: Vec<u8>, name: String, description: String, avatar: Option<Vec<u8>>) -> Result<i64, MimirError> {
         let mediator = self.inner.mediator().ok_or(MimirError::Connection("no mediator".into()))?;
-        // Use first known mediator, falling back to the first default mediator
-        // from config so brand-new users (no chats yet) can still create a group.
-        let mediator_pk = self.inner.storage.get_known_mediators().into_iter().next()
-            .or_else(|| self.inner.config().default_mediators.first().cloned())
-            .ok_or(MimirError::Connection("no mediators configured".into()))?;
+        if mediator_pubkey.len() != 32 {
+            return Err(MimirError::Protocol("mediator pubkey must be 32 bytes".into()));
+        }
+        let mediator_pk = mediator_pubkey;
+        let _ = self.inner.storage.add_mediator(mediator_pk.clone(), String::new());
 
         let shared_key = crypto::generate_shared_key();
         let chat_id = mediator.create_chat(mediator_pk.clone(), name.clone(), description.clone(), avatar.clone())?;
@@ -575,8 +599,38 @@ impl MimirApp {
         // Encrypt shared key for recipient.
         let encrypted_key = crypto::encrypt_shared_key(chat.shared_key, pubkey.clone())?;
 
-        mediator.send_invite(chat.mediator_pubkey, chat_id, pubkey, encrypted_key)?;
+        mediator.send_invite(chat.mediator_pubkey.clone(), chat_id, pubkey.clone(), encrypted_key)?;
+
+        // Point the invitee at the mediator over P2P as well. The invite above
+        // is the authorization and stays server-side; this only tells them
+        // which server to talk to, which they cannot discover otherwise if
+        // they have never used it. Queued first so an invitee who is offline
+        // right now still gets it from the on-connect flush.
+        let mpk = chat.mediator_pubkey;
+        let _ = self.inner.storage.queue_invite_notice(pubkey.clone(), mpk.clone());
+        if let Some(peer) = self.inner.peer() {
+            if peer.send_group_invite_notice(pubkey.clone(), mpk.clone()).is_ok() {
+                self.inner.storage.clear_invite_notice(pubkey, mpk);
+            }
+        }
         Ok(())
+    }
+
+    /// Pending "an invite is waiting for you on this mediator" notices.
+    pub fn get_mediator_invitations(&self) -> Vec<crate::storage::StoredMediatorInvitation> {
+        self.inner.storage.get_mediator_invitations()
+    }
+
+    /// Register the mediator and start dialing it. Once authenticated it pushes
+    /// the invite itself, which lands in the normal `on_group_invite_received`
+    /// flow — this call does not join any chat by itself.
+    pub fn accept_mediator_invitation(&self, mediator_pubkey: Vec<u8>) -> Result<(), MimirError> {
+        self.add_mediator(mediator_pubkey.clone(), String::new())?;
+        self.inner.storage.delete_mediator_invitation(mediator_pubkey)
+    }
+
+    pub fn decline_mediator_invitation(&self, mediator_pubkey: Vec<u8>) -> Result<(), MimirError> {
+        self.inner.storage.delete_mediator_invitation(mediator_pubkey)
     }
 
     pub fn accept_group_invite(&self, invite_id: i64) -> Result<(), MimirError> {
@@ -591,19 +645,24 @@ impl MimirApp {
             .ok_or(MimirError::Crypto("no account".into()))?;
         let shared_key = crypto::decrypt_shared_key(invite.encrypted_data.clone(), privkey)?;
 
-        // Respond to invite. Use the mediator pubkey saved with the invite on
-        // receipt — falling back to the first-known-mediator heuristic only for
-        // legacy invites that pre-date the stored column.
+        // The mediator is whichever one delivered the invite, saved on receipt.
+        // Invites predating that column carry an empty value; there is no
+        // honest way to recover it — the old first-known-mediator guess was a
+        // coin flip as soon as more than one mediator is registered, and
+        // guessing wrong sends the accept to a server that never issued it.
         let chat_id = invite.chat_id;
-        let mediator_pk = if invite.mediator_pubkey.is_empty() {
-            self.inner.storage.get_known_mediators().into_iter().next()
-                .or_else(|| self.inner.config().default_mediators.first().cloned())
-                .unwrap_or_default()
-        } else {
-            invite.mediator_pubkey.clone()
-        };
+        if invite.mediator_pubkey.is_empty() {
+            return Err(MimirError::Io(
+                "this invite predates multi-mediator support — ask the sender to invite you again".into()
+            ));
+        }
+        let mediator_pk = invite.mediator_pubkey.clone();
 
         mediator.respond_to_invite(mediator_pk.clone(), chat_id, invite_id, true)?;
+
+        // Joining a chat makes its mediator one of ours: register it so it is
+        // dialed on the next start and shows up in the mediators settings.
+        let _ = self.inner.storage.add_mediator(mediator_pk.clone(), String::new());
 
         // Load the invite's avatar (if any) so the new group_chats row keeps it
         // — otherwise the chat would reset to a blank avatar after accept.
@@ -789,14 +848,15 @@ impl MimirApp {
         Ok(())
     }
 
-    /// Toggle the "accept messages from contacts only" policy. When `true`,
-    /// `get_contact_flags` returns -1 for strangers (no contact row, not
-    /// blocked) instead of 0, so the network layer drops their contact
-    /// requests, info requests, calls, and messages. Default is `false`.
-    /// Safe to call before or after `start()`.
-    pub fn set_accept_only_from_contacts(&self, only_contacts: bool) {
-        self.inner.accept_only_from_contacts
-            .store(only_contacts, std::sync::atomic::Ordering::Relaxed);
+    /// Set the "who can send you contact requests" policy. When `true`, only
+    /// existing contacts may reach us and requests from strangers are dropped;
+    /// `false` (the default) lets anyone ask. Safe to call before or after
+    /// `start()`; takes effect on the next incoming request.
+    ///
+    /// Independent of `block_contact`, which shuts out one specific peer.
+    pub fn set_block_stranger_contact_requests(&self, block: bool) {
+        self.inner.block_stranger_contact_requests
+            .store(block, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Set the max attachment size (bytes) fetched without asking the user, per
@@ -1084,6 +1144,33 @@ impl MimirApp {
     pub fn get_known_mediators(&self) -> Vec<Vec<u8>> {
         self.inner.storage.get_known_mediators()
     }
+
+    // ── Mediator registry ────────────────────────────────────────────────────
+
+    pub fn get_mediators(&self) -> Vec<crate::storage::StoredMediator> {
+        self.inner.storage.get_mediators()
+    }
+    /// Register a mediator and start dialing it right away, so the settings
+    /// screen can show it come online without an app restart.
+    pub fn add_mediator(&self, pubkey: Vec<u8>, name: String) -> Result<(), MimirError> {
+        self.inner.storage.add_mediator(pubkey.clone(), name)?;
+        if let Some(m) = self.inner.mediator() {
+            let _ = m.connect_to_mediator(pubkey);
+        }
+        Ok(())
+    }
+    pub fn rename_mediator(&self, pubkey: Vec<u8>, name: String) -> Result<(), MimirError> {
+        self.inner.storage.rename_mediator(pubkey, name)
+    }
+    pub fn set_default_mediator(&self, pubkey: Vec<u8>) -> Result<(), MimirError> {
+        self.inner.storage.set_default_mediator(pubkey)
+    }
+    pub fn get_default_mediator(&self) -> Option<Vec<u8>> {
+        self.inner.storage.get_default_mediator()
+    }
+    pub fn delete_mediator(&self, pubkey: Vec<u8>) -> Result<(), MimirError> {
+        self.inner.storage.delete_mediator(pubkey)
+    }
     pub fn get_max_server_msg_id(&self, chat_id: i64) -> i64 {
         self.inner.storage.get_max_server_msg_id(chat_id)
     }
@@ -1190,7 +1277,13 @@ impl MimirApp {
         self.inner.storage.add_contact_request(pubkey, message, nickname, info, avatar_bytes)
     }
     pub fn accept_contact_request(&self, request_id: i64) -> Result<i64, MimirError> {
-        self.inner.storage.accept_contact_request(request_id)
+        let contact_id = self.inner.storage.accept_contact_request(request_id)?;
+        // Both sides may have added each other at the same time. Accepting
+        // theirs settles ours too, so drop any request we still had queued.
+        if let Some(contact) = self.inner.storage.get_contact(contact_id) {
+            let _ = self.inner.storage.clear_outgoing_request(contact.pubkey);
+        }
+        Ok(contact_id)
     }
     pub fn delete_contact_request(&self, request_id: i64) -> Result<(), MimirError> {
         self.inner.storage.delete_contact_request(request_id)
@@ -1355,11 +1448,18 @@ fn retry_unsent_connections(inner: &AppInner) {
         Some(p) => p,
         None => return,
     };
-    let contacts_with_unsent = inner.storage.get_contacts_with_unsent();
+    // Undelivered invite notices need a connection just as much as unsent
+    // messages do, and nothing else would ever dial for them.
+    let mut contacts_with_unsent = inner.storage.get_contacts_with_unsent();
+    for pubkey in inner.storage.get_contacts_with_pending_notices() {
+        if !contacts_with_unsent.contains(&pubkey) {
+            contacts_with_unsent.push(pubkey);
+        }
+    }
     if contacts_with_unsent.is_empty() {
         return;
     }
-    info!("Retrying connections for {} contacts with unsent messages", contacts_with_unsent.len());
+    info!("Retrying connections for {} contacts with unsent data", contacts_with_unsent.len());
     for pubkey in contacts_with_unsent {
         if let Err(e) = peer.connect_to_contact(pubkey) {
             tracing::debug!("retry connect failed: {e}");

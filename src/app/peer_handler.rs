@@ -1,7 +1,7 @@
 //! Internal PeerEventListener — stores messages, forwards calls, tracks delivery.
 
 use std::sync::Arc;
-use tracing::{info, error};
+use tracing::{info, debug, error};
 use crate::callbacks::PeerEventListener;
 use crate::types::CallStatus;
 use super::inner::AppInner;
@@ -149,8 +149,11 @@ impl PeerEventListener for InternalPeerHandler {
         let contact_id = self.inner.storage.get_contact_id(pubkey.clone());
         if contact_id > 0 {
             if let Some(peer) = self.inner.peer() {
-                let _ = peer.send_contact_response(pubkey, true);
+                let _ = peer.send_contact_response(pubkey.clone(), true);
             }
+            // Their request settles ours: we already consider them a contact
+            // and just told them so, so stop showing "waiting for response".
+            let _ = self.inner.storage.clear_outgoing_request(pubkey);
             return;
         }
         match self.inner.storage.add_contact_request(pubkey, message, nickname, info, avatar) {
@@ -159,12 +162,36 @@ impl PeerEventListener for InternalPeerHandler {
         }
     }
 
+    fn on_group_invite_notice(&self, pubkey: Vec<u8>, mediator_pubkey: Vec<u8>) {
+        // Already ours? Then the mediator can reach us and will push the real
+        // invite by itself (or already has) — the notice has done its job and
+        // there is nothing to ask the user about.
+        let known = self.inner.storage.get_known_mediators()
+            .iter().any(|m| *m == mediator_pubkey);
+        if known {
+            debug!("Invite notice for already-known mediator {}", hex::encode(&mediator_pubkey[..4]));
+            return;
+        }
+        if let Err(e) = self.inner.storage.add_mediator_invitation(mediator_pubkey.clone(), pubkey.clone()) {
+            error!("Failed to store mediator invitation: {e}");
+            return;
+        }
+        self.inner.listener().on_mediator_invitation(pubkey, mediator_pubkey);
+    }
+
     fn on_contact_response(&self, pubkey: Vec<u8>, accepted: bool) {
         if accepted {
             let contact_id = self.inner.storage.get_contact_id(pubkey.clone());
             if contact_id == 0 {
                 let _ = self.inner.storage.add_contact(pubkey.clone(), String::new());
             }
+            // Settled — the contact is now a normal one.
+            let _ = self.inner.storage.clear_outgoing_request(pubkey.clone());
+        } else {
+            // Keep the row so the UI can show "declined" instead of silently
+            // looking like an ordinary contact. Also stops the on-connect
+            // flush from re-sending the request on every reconnect.
+            let _ = self.inner.storage.set_outgoing_request_declined(pubkey.clone());
         }
         self.inner.listener().on_contact_response(pubkey, accepted);
     }

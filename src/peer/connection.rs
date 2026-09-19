@@ -64,6 +64,9 @@ pub enum OutgoingCmd {
     CallPacket(Vec<u8>),
     ContactRequest { message: String },
     ContactResponse { accepted: bool },
+    /// "A group invite is waiting for you at this mediator." See
+    /// `protocol::encode_group_invite_notice`.
+    GroupInviteNotice { mediator_pubkey: Vec<u8> },
     FileRequest { guid: i64, name: String, hash: String, size: i64 },
     Disconnect,
     /// Sent by register_contact when a newer connection replaces this one.
@@ -553,6 +556,37 @@ async fn message_loop(
     let mut dead_contact = false;
     let mut call_ring_start: Option<Instant> = None;
 
+    // Flush a contact request queued while this peer was unreachable.
+    //
+    // This lives here rather than behind `on_contact_connected` because that
+    // callback fires (above) before `run_outbound`/`run_inbound` return and
+    // register this connection's command channel — a `send_cmd` from the
+    // callback would race the registration and usually be dropped. Writing
+    // straight to `write_tx` is race-free, and covers both the first send and
+    // the retry after a reconnect with one code path.
+    if let Some(message) = ctx.info_cb.get_pending_contact_request(contact_key.to_vec()) {
+        if let Err(e) = handle_outgoing(
+            OutgoingCmd::ContactRequest { message },
+            &write_tx, &data_write_tx, &mut call_status, &ctx, &contact_key, &mut last_pong,
+        ).await {
+            tracing::warn!("Failed to send queued contact request to {}: {}", &address, e);
+        }
+    }
+
+    // Same idea for group-invite notices queued while this peer was offline —
+    // which is exactly when they matter, since the recipient not knowing the
+    // mediator is the problem the notice exists to solve. Cleared only on a
+    // successful hand-off to the writer, so a failed send is retried next time.
+    for mediator_pubkey in ctx.info_cb.get_pending_invite_notices(contact_key.to_vec()) {
+        match handle_outgoing(
+            OutgoingCmd::GroupInviteNotice { mediator_pubkey: mediator_pubkey.clone() },
+            &write_tx, &data_write_tx, &mut call_status, &ctx, &contact_key, &mut last_pong,
+        ).await {
+            Ok(()) => ctx.info_cb.clear_invite_notice(contact_key.to_vec(), mediator_pubkey),
+            Err(e) => tracing::warn!("Failed to send queued invite notice to {}: {}", &address, e),
+        }
+    }
+
     'main: loop {
         // Dynamic ping interval and idle timeout based on call state.
         //
@@ -650,12 +684,32 @@ async fn message_loop(
                         break 'main;
                     }
                     Some(c) => {
+                        // Sending a contact request/response can change our own
+                        // permission for this peer — accepting a request creates
+                        // the contact. Without re-reading the flags afterwards
+                        // the cached value stays at "stranger" and we keep
+                        // dropping everything this peer sends until the
+                        // connection is torn down and rebuilt.
+                        let permission_changed = matches!(
+                            c,
+                            OutgoingCmd::ContactRequest { .. } | OutgoingCmd::ContactResponse { .. }
+                        );
                         if let Err(e) = handle_outgoing(
                             c, &write_tx, &data_write_tx, &mut call_status,
                             &ctx, &contact_key, &mut last_pong,
                         ).await {
                             tracing::error!("Error sending to {}: {}", &address, e);
                             break 'main;
+                        }
+                        if permission_changed {
+                            let was_allowed = contact_flags > 0;
+                            contact_flags = ctx.info_cb.get_contact_flags(contact_key.to_vec());
+                            // Just became a contact: fetch the profile we were
+                            // not allowed to ask for when this connection opened.
+                            if !was_allowed && contact_flags > 0 {
+                                let since = ctx.info_cb.get_contact_update_time(contact_key.to_vec());
+                                let _ = write_info_request(&conn, since as i64).await;
+                            }
                         }
                     }
                 }
@@ -798,9 +852,11 @@ async fn handle_incoming(
         }
 
         IncomingFrame::ContactRequest(req) => {
-            // Negative flags = explicitly blocked; drop even contact requests.
-            if *contact_flags < 0 {
-                tracing::debug!("Ignoring contact request from blocked peer {}", hex::encode(contact_key));
+            // Covers both an explicit block and the user's "who can send you
+            // contact requests" policy. Asked fresh rather than read off the
+            // cached flags, so a policy change applies to live connections.
+            if !ctx.info_cb.allow_contact_request(contact_key.to_vec()) {
+                tracing::debug!("Ignoring contact request from {}", hex::encode(contact_key));
                 return Ok(());
             }
             ctx.event_cb.on_contact_request(
@@ -812,6 +868,16 @@ async fn handle_incoming(
             );
             // Re-query flags in case the app auto-accepts or creates the contact.
             *contact_flags = ctx.info_cb.get_contact_flags(contact_key.to_vec());
+        }
+
+        IncomingFrame::GroupInviteNotice(mediator_pubkey) => {
+            // Contacts only. The notice makes the recipient dial a server they
+            // have never heard of, so a stranger must not be able to send one.
+            if *contact_flags <= 0 {
+                tracing::debug!("Ignoring invite notice from non-contact {}", hex::encode(contact_key));
+                return Ok(());
+            }
+            ctx.event_cb.on_group_invite_notice(contact_key.to_vec(), mediator_pubkey);
         }
 
         IncomingFrame::ContactResponse(accepted) => {
@@ -930,6 +996,12 @@ async fn handle_outgoing(
                 .map_err(|_| MimirError::Io("write channel closed".to_string()))?;
         }
 
+        OutgoingCmd::GroupInviteNotice { mediator_pubkey } => {
+            let bytes = encode_group_invite_notice(&mediator_pubkey);
+            write_tx.send(bytes)
+                .map_err(|_| MimirError::Io("write channel closed".to_string()))?;
+        }
+
         OutgoingCmd::FileRequest { guid, name, hash, size: _ } => {
             let req = super::protocol::FileRequest { guid, name, hash };
             let bytes = encode_file_request(&req)?;
@@ -1009,6 +1081,7 @@ pub enum IncomingFrame {
     CallHangup,
     CallPacket(Vec<u8>),
     ContactRequest(super::protocol::ContactRequest),
+    GroupInviteNotice(Vec<u8>),
     ContactResponse(bool),
     FileRequest(super::protocol::FileRequest),
     Ok(i64),
@@ -1085,6 +1158,11 @@ async fn read_one_frame(conn: &AsyncConn) -> Result<IncomingFrame, MimirError> {
         MSG_TYPE_CONTACT_REQUEST => {
             let req = read_contact_request(conn).await?;
             IncomingFrame::ContactRequest(req)
+        }
+
+        MSG_TYPE_GROUP_INVITE => {
+            let mediator_pubkey = read_group_invite_notice(conn).await?;
+            IncomingFrame::GroupInviteNotice(mediator_pubkey)
         }
 
         MSG_TYPE_FILE_REQUEST => {

@@ -12,6 +12,7 @@ pub mod groups;
 pub mod group_msg;
 pub mod members;
 pub mod invites;
+pub mod mediators;
 pub mod drafts;
 pub mod reactions;
 pub mod files;

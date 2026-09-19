@@ -25,7 +25,7 @@ pub use app::{MimirApp, AppEventListener};
 pub use app::send::AttachmentSpec;
 pub use config::{AppConfig, load_config, save_config, default_config, default_ygg_peers};
 pub use identity::{KeyPair, generate_keypair, keypair_from_seed};
-pub use storage::{StoredAccount, StoredContact, PeerAddress, StoredMessage, StoredGroupChat, StoredGroupMessage, StoredMember, StoredInvite, StoredContactRequest, StoredDraft, MemberUpdate, Reaction, ReactionTarget, FileItem, FixStats};
+pub use storage::{StoredAccount, StoredContact, PeerAddress, StoredMessage, StoredGroupChat, StoredGroupMessage, StoredMediator, StoredMediatorInvitation, StoredMember, StoredInvite, StoredContactRequest, StoredDraft, MemberUpdate, Reaction, ReactionTarget, FileItem, FixStats};
 // MimirStorage itself is internal now (only MimirApp wraps it) and no longer
 // surfaced across the UniFFI boundary.
 pub use files::FilesNode;

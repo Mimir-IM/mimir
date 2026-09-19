@@ -170,3 +170,25 @@ pub struct FileItem {
     pub contact_id: i64,
     pub chat_id: i64,
 }
+
+/// A mediator the user has registered. `name` is a purely local label — the
+/// mediator protocol has no concept of a server name, so it is whatever the
+/// user typed (empty until they name it). `chat_count` is how many group
+/// chats currently live on this mediator; deleting one that still hosts
+/// chats is refused, and the UI uses the count to say why.
+pub struct StoredMediator {
+    pub pubkey: Vec<u8>,
+    pub name: String,
+    pub added_at: i64,
+    pub is_default: bool,
+    pub chat_count: i32,
+}
+
+/// A pending "there is a group invite for you on this mediator" notice from a
+/// contact. Accepting it registers the mediator and connects, after which the
+/// mediator pushes the real invite through the normal path.
+pub struct StoredMediatorInvitation {
+    pub mediator_pubkey: Vec<u8>,
+    pub from_pubkey: Vec<u8>,
+    pub time: i64,
+}
