@@ -11,7 +11,7 @@ pub mod protocol;
 use std::sync::Arc;
 
 use crate::peer::PeerNode;
-use crate::types::{GroupMember, GroupMemberInfo, GroupMessage};
+use crate::types::{ChannelInfo, ChatStats, GroupMember, GroupMemberInfo, GroupMessage, SubscribeInfo};
 use crate::{MediatorEventListener, MimirError};
 use manager::MediatorManager;
 
@@ -99,7 +99,10 @@ impl MediatorNode {
 
     /// Create a new group chat.  Includes proof-of-work (~1–5 seconds CPU).
     /// Returns the new chat ID assigned by the mediator.
-    pub fn create_chat(&self, mediator_pubkey: Vec<u8>, name: String, description: String, avatar: Option<Vec<u8>>) -> Result<i64, MimirError> {
+    ///
+    /// `flags` selects the chat kind: 0 for an ordinary group,
+    /// `CHAT_FLAG_CHANNEL` (optionally with `CHAT_FLAG_PUBLIC`) for a channel.
+    pub fn create_chat(&self, mediator_pubkey: Vec<u8>, name: String, description: String, avatar: Option<Vec<u8>>, flags: u8) -> Result<i64, MimirError> {
         let key = to_key32(&mediator_pubkey)?;
         let sk = Arc::clone(&self.sk);
         self.rt.block_on(async move {
@@ -109,6 +112,7 @@ impl MediatorNode {
                 &name,
                 &description,
                 avatar.as_deref(),
+                flags,
             ).await
         })
     }
@@ -177,15 +181,42 @@ impl MediatorNode {
     /// Returns the server's last message ID (use to fetch missed messages).
     /// Also fires `on_subscribed` so the caller can fetch history asynchronously.
     /// The subscription is persisted locally so it is restored on reconnect.
-    pub fn subscribe(&self, mediator_pubkey: Vec<u8>, chat_id: i64) -> Result<i64, MimirError> {
+    pub fn subscribe(&self, mediator_pubkey: Vec<u8>, chat_id: i64) -> Result<SubscribeInfo, MimirError> {
         let key = to_key32(&mediator_pubkey)?;
         let hex = hex::encode(key);
         self.rt.block_on(async move {
             let client = self.manager.get_or_create(&key).await?;
-            let last_id = client.subscribe(chat_id).await?;
+            let info = client.subscribe(chat_id).await?;
             self.manager.remember_subscription(&hex, chat_id);
-            self.manager.fire_subscribed(&key, chat_id, last_id);
-            Ok(last_id)
+            self.manager.fire_subscribed(&key, chat_id, info.last_id);
+            Ok(info)
+        })
+    }
+
+    /// Join a public channel by id. Idempotent: joining twice succeeds.
+    pub fn join_chat(&self, mediator_pubkey: Vec<u8>, chat_id: i64) -> Result<ChannelInfo, MimirError> {
+        let key = to_key32(&mediator_pubkey)?;
+        self.rt.block_on(async move {
+            let client = self.manager.get_or_create(&key).await?;
+            client.join_chat(chat_id).await
+        })
+    }
+
+    /// Describe a public channel without joining it.
+    pub fn get_chat_info(&self, mediator_pubkey: Vec<u8>, chat_id: i64) -> Result<ChannelInfo, MimirError> {
+        let key = to_key32(&mediator_pubkey)?;
+        self.rt.block_on(async move {
+            let client = self.manager.get_or_create(&key).await?;
+            client.get_chat_info(chat_id).await
+        })
+    }
+
+    /// Subscriber and online counts for a chat.
+    pub fn get_chat_stats(&self, mediator_pubkey: Vec<u8>, chat_id: i64) -> Result<ChatStats, MimirError> {
+        let key = to_key32(&mediator_pubkey)?;
+        self.rt.block_on(async move {
+            let client = self.manager.get_or_create(&key).await?;
+            client.get_chat_stats(chat_id).await
         })
     }
 

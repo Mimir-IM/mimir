@@ -106,6 +106,27 @@ dictionary GroupMemberInfo {
     i64     timestamp;
 };
 
+/// A public channel as the mediator describes it, before or after joining.
+/// `flags` mirrors the chat kind bits: 1 = channel, 2 = public.
+dictionary ChannelInfo {
+    i64    chat_id;
+    string name;
+    string description;
+    bytes? avatar;
+    bytes  owner_pubkey;
+    u8     flags;
+    u32    subscribers;
+};
+
+/// Subscriber and online counts for a chat. For a channel these are the only
+/// membership facts the mediator discloses — the subscriber list is never
+/// served to anyone, the owner included.
+dictionary ChatStats {
+    i64 chat_id;
+    u32 subscribers;
+    u32 online;
+};
+
 /// File metadata returned by FilesNode.file_info.
 dictionary FileInfo {
     u64 total_size;
@@ -275,6 +296,13 @@ dictionary StoredGroupChat {
     i32     unread_count;
     boolean muted;
     boolean read_only;
+    /// Broadcast-only chat: only the owner posts. No member list, no presence.
+    boolean is_channel;
+    /// Public channel — joinable by anyone holding the invite link.
+    boolean is_public;
+    /// Last known counts from the mediator; 0 until the first subscribe.
+    i32     subscriber_count;
+    i32     online_count;
 };
 
 dictionary StoredGroupMessage {
@@ -320,6 +348,8 @@ dictionary StoredInvite {
     bytes  encrypted_data;
     i32    status;
     bytes  mediator_pubkey;
+    /// Chat kind flags: 1 = channel, 2 = public. 0 for an ordinary group.
+    i32    flags;
 };
 
 dictionary StoredContactRequest {
@@ -412,6 +442,9 @@ callback interface AppEventListener {
     void on_mediator_invitation(bytes from_pubkey, bytes mediator_pubkey);
     void on_group_members_changed(i64 chat_id);
     void on_group_member_online(i64 chat_id, bytes pubkey, boolean online);
+    /// Fresh subscriber/online counts for a chat, after a subscribe or an
+    /// explicit refresh_chat_stats. Never pushed by the mediator.
+    void on_chat_stats(i64 chat_id, u32 subscribers, u32 online);
     /// Mutual authentication with a mediator succeeded. Fires regardless of
     /// whether we have any group chats on that mediator.
     void on_mediator_authenticated(bytes mediator_pubkey);
@@ -512,6 +545,16 @@ interface MimirApp {
 
     // Groups (network-side ops)
     [Throws=MimirError] i64 create_group(bytes mediator_pubkey, string name, string description, bytes? avatar);
+    /// Create a broadcast channel. A public one is joinable by link alone.
+    [Throws=MimirError] i64 create_channel(bytes mediator_pubkey, string name, string description, bytes? avatar, boolean public);
+    /// Describe a public channel without joining it, for the confirm screen
+    /// a link opens. Nothing is stored and no membership is created.
+    [Throws=MimirError] ChannelInfo preview_public_channel(bytes mediator_pubkey, i64 chat_id);
+    /// Join a public channel from an invite link. `shared_key` comes from the
+    /// link fragment and is never sent to the mediator.
+    [Throws=MimirError] i64 join_public_channel(bytes mediator_pubkey, i64 chat_id, bytes shared_key);
+    /// Pull fresh subscriber/online counts and cache them on the chat row.
+    [Throws=MimirError] ChatStats refresh_chat_stats(i64 chat_id);
     [Throws=MimirError] i64 send_group_message(i64 chat_id, i64 guid, i64 reply_to, i64 send_time, i32 msg_type, bytes data);
     [Throws=MimirError] void delete_group_message(i64 chat_id, i64 guid);
     [Throws=MimirError] void subscribe_to_chat(i64 chat_id);
@@ -604,7 +647,7 @@ interface MimirApp {
     FixStats fix_corrupted_group_messages();
 
     // Group chats (storage-backed)
-    [Throws=MimirError] void save_group_chat(i64 chat_id, string name, string description, bytes? avatar_bytes, bytes mediator_pubkey, bytes owner_pubkey, bytes shared_key);
+    [Throws=MimirError] void save_group_chat(i64 chat_id, string name, string description, bytes? avatar_bytes, bytes mediator_pubkey, bytes owner_pubkey, bytes shared_key, i32 flags);
     StoredGroupChat? get_group_chat(i64 chat_id);
     sequence<StoredGroupChat> get_group_chats();
     [Throws=MimirError] void delete_group_chat(i64 chat_id);
@@ -659,7 +702,7 @@ interface MimirApp {
     string? get_member_nickname(i64 chat_id, i64 member_id);
 
     // Invites (storage-backed)
-    [Throws=MimirError] i64 save_group_invite(i64 chat_id, i64 invite_id, bytes from_pubkey, i64 timestamp, string name, string description, bytes? avatar_bytes, bytes encrypted_data, bytes mediator_pubkey);
+    [Throws=MimirError] i64 save_group_invite(i64 chat_id, i64 invite_id, bytes from_pubkey, i64 timestamp, string name, string description, bytes? avatar_bytes, bytes encrypted_data, bytes mediator_pubkey, i32 flags);
     sequence<StoredInvite> get_pending_invites();
     [Throws=MimirError] void update_invite_status(i64 invite_id, i32 status);
     [Throws=MimirError] void delete_invite(i64 invite_id);

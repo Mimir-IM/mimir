@@ -55,6 +55,9 @@ pub trait AppEventListener: Send + Sync {
     fn on_mediator_invitation(&self, from_pubkey: Vec<u8>, mediator_pubkey: Vec<u8>);
     fn on_group_members_changed(&self, chat_id: i64);
     fn on_group_member_online(&self, chat_id: i64, pubkey: Vec<u8>, online: bool);
+    /// Fresh subscriber/online counts for a chat, after a subscribe or an
+    /// explicit `refresh_chat_stats`. The mediator never pushes these.
+    fn on_chat_stats(&self, chat_id: i64, subscribers: u32, online: u32);
 
     /// Mutual authentication with a mediator succeeded. Fires *regardless*
     /// of whether we have any chats to subscribe to on that mediator, so the
@@ -111,6 +114,9 @@ pub(crate) struct AppInner {
     pub subscribed_chats: Mutex<HashSet<i64>>,
     /// Our public key (set once at construction).
     pub my_pubkey: Vec<u8>,
+    /// Our Ed25519 identity key. Used to sign group/channel posts so the
+    /// mediator cannot forge authorship — see [`crate::messages::group_signing_bytes`].
+    pub signing_key: ed25519_dalek::SigningKey,
     /// User policy from the Android "Who can send you contact requests"
     /// preference: when `true`, requests from strangers are dropped and only
     /// existing contacts can reach us. Defaults to `false` (= "everyone").
@@ -134,6 +140,12 @@ pub(crate) struct AppInner {
 }
 
 impl AppInner {
+    /// Sign a group/channel post so recipients can verify we wrote it.
+    pub fn sign_group_message(&self, chat_id: i64, guid: i64, send_time: i64, msg_type: i32, data: &[u8]) -> Vec<u8> {
+        let bytes = crate::messages::group_signing_bytes(chat_id, guid, send_time, msg_type, data);
+        crate::crypto::sign(&self.signing_key, &bytes)
+    }
+
     pub fn peer(&self) -> Option<&Arc<PeerNode>> {
         self.peer_node.get()
     }

@@ -130,6 +130,7 @@ mod tests {
         s.save_group_chat(
             1001, "Test Group".into(), "A test".into(), None,
             fake_pubkey(0x20), fake_pubkey(0x21), vec![0x30; 32],
+            0,
         ).unwrap();
         let chat = s.get_group_chat(1001).unwrap();
         assert_eq!(chat.name, "Test Group");
@@ -143,6 +144,7 @@ mod tests {
         s.save_group_chat(
             2001, "Del Group".into(), "".into(), None,
             fake_pubkey(0x40), fake_pubkey(0x41), vec![0x50; 32],
+            0,
         ).unwrap();
         s.delete_group_chat(2001).unwrap();
         assert!(s.get_group_chat(2001).is_none());
@@ -154,6 +156,7 @@ mod tests {
         s.save_group_chat(
             3001, "RO Group".into(), "".into(), None,
             fake_pubkey(0x60), fake_pubkey(0x61), vec![0x70; 32],
+            0,
         ).unwrap();
         s.set_group_chat_read_only(3001, true).unwrap();
         assert!(s.get_group_chat(3001).unwrap().read_only);
@@ -167,6 +170,7 @@ mod tests {
         s.save_group_chat(
             4001, "Msg Group".into(), "".into(), None,
             fake_pubkey(0x80), fake_pubkey(0x81), vec![0x90; 32],
+            0,
         ).unwrap();
         s.add_group_message(
             4001, 1, 500, fake_pubkey(0x82), &[], 7000, 0, false, b"hello group".to_vec(), 0, false,
@@ -181,6 +185,7 @@ mod tests {
         s.save_group_chat(
             5001, "Unread Group".into(), "".into(), None,
             fake_pubkey(0xA0), fake_pubkey(0xA1), vec![0xB0; 32],
+            0,
         ).unwrap();
         let id = s.add_group_message(
             5001, 1, 600, fake_pubkey(0xA2), &[], 8000, 0, false, b"msg1".to_vec(), 0, false,
@@ -198,6 +203,7 @@ mod tests {
         s.save_group_chat(
             6001, "Member Group".into(), "".into(), None,
             fake_pubkey(0xC0), fake_pubkey(0xC1), vec![0xD0; 32],
+            0,
         ).unwrap();
         s.update_member_info(6001, fake_pubkey(0xC2), Some("Alice".into()), None, None).unwrap();
         assert_eq!(s.get_member_count(6001), 1);
@@ -212,7 +218,7 @@ mod tests {
         let (s, _d) = temp_storage();
         s.save_group_invite(
             7001, 1, fake_pubkey(0xD0), 9000, "Invite Chat".into(),
-            "desc".into(), None, vec![0xE0; 64], fake_pubkey(0xD1),
+            "desc".into(), None, vec![0xE0; 64], fake_pubkey(0xD1), 0,
         ).unwrap();
         let invites = s.get_pending_invites();
         assert_eq!(invites.len(), 1);
@@ -257,10 +263,12 @@ mod tests {
         s.save_group_chat(
             8001, "G1".into(), "".into(), None,
             fake_pubkey(0xF0), fake_pubkey(0xF1), vec![0; 32],
+            0,
         ).unwrap();
         s.save_group_chat(
             8002, "G2".into(), "".into(), None,
             fake_pubkey(0xF0), fake_pubkey(0xF2), vec![0; 32], // same mediator
+            0,
         ).unwrap();
         let meds = s.get_known_mediators();
         assert_eq!(meds.len(), 1); // deduplicated
@@ -340,6 +348,7 @@ mod tests {
         s.save_group_chat(
             chat_id, "G".into(), "".into(), None,
             fake_pubkey(0xE0), fake_pubkey(0xE1), vec![0; 32],
+            0,
         ).unwrap();
         let author = fake_pubkey(0xA1);
         s.update_member_info(chat_id, author.clone(), Some("A".into()), None, None).unwrap();
@@ -372,6 +381,7 @@ mod tests {
         s.save_group_chat(
             chat_id, "G".into(), "".into(), None,
             fake_pubkey(0xE0), fake_pubkey(0xE1), vec![0; 32],
+            0,
         ).unwrap();
         let alice = fake_pubkey(0x01);
         let bob = fake_pubkey(0x02);
@@ -395,6 +405,7 @@ mod tests {
         s.save_group_chat(
             chat_id, "G".into(), "".into(), None,
             fake_pubkey(0xC0), fake_pubkey(0xC1), vec![0; 32],
+            0,
         ).unwrap();
         let author = fake_pubkey(0xAA);
         s.update_member_info(chat_id, author.clone(), Some("A".into()), None, None).unwrap();
@@ -423,6 +434,7 @@ mod tests {
         s.save_group_chat(
             chat_id, "G".into(), "".into(), None,
             fake_pubkey(0xE0), fake_pubkey(0xE1), vec![0; 32],
+            0,
         ).unwrap();
         let author = fake_pubkey(0xA1);
         s.update_member_info(chat_id, author.clone(), Some("A".into()), None, None).unwrap();
@@ -633,6 +645,7 @@ mod tests {
         s.save_group_chat(
             chat_id, "G".into(), "".into(), None,
             fake_pubkey(0xD0), fake_pubkey(0xD1), vec![0; 32],
+            0,
         ).unwrap();
         let author = fake_pubkey(0xA1);
         s.update_member_info(chat_id, author.clone(), Some("Alice".into()), None, None).unwrap();
@@ -666,6 +679,7 @@ mod tests {
         s.save_group_chat(
             chat_id, "G".into(), "".into(), None,
             fake_pubkey(0xE0), fake_pubkey(0xE1), vec![0; 32],
+            0,
         ).unwrap();
         // Register some members so sender_id resolves.
         let alice = fake_pubkey(0xA1);
@@ -745,6 +759,7 @@ mod tests {
         s.save_group_chat(
             9001, "G".into(), "".into(), None,
             fake_pubkey(0xF0), fake_pubkey(0xF1), vec![0; 32],
+            0,
         ).unwrap();
         let meds = s.get_mediators();
         assert_eq!(meds.len(), 1);
@@ -759,6 +774,7 @@ mod tests {
         s.save_group_chat(
             9002, "G".into(), "".into(), None,
             fake_pubkey(0xF0), fake_pubkey(0xF1), vec![0; 32],
+            0,
         ).unwrap();
         s.add_mediator(fake_pubkey(0xF5), "spare".into()).unwrap();
 

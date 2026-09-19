@@ -20,7 +20,7 @@ use tokio::sync::{broadcast, oneshot, Mutex};
 use tokio::time;
 use ygg_stream::{AsyncConn, AsyncNode};
 
-use crate::types::{GroupMember, GroupMemberInfo, GroupMessage};
+use crate::types::{ChannelInfo, ChatStats, GroupMember, GroupMemberInfo, GroupMessage, SubscribeInfo};
 use crate::{MimirError, MediatorEventListener};
 use super::protocol::*;
 
@@ -169,7 +169,10 @@ impl MediatorClient {
     }
 
     /// `CMD_CREATE_CHAT` — includes proof-of-work (may take a few seconds).
-    pub async fn create_chat(&self, sk: &SigningKey, name: &str, description: &str, avatar: Option<&[u8]>) -> Result<i64, MimirError> {
+    ///
+    /// `flags` is the chat kind (`CHAT_FLAG_CHANNEL` / `CHAT_FLAG_PUBLIC`);
+    /// 0 creates an ordinary private group.
+    pub async fn create_chat(&self, sk: &SigningKey, name: &str, description: &str, avatar: Option<&[u8]>, flags: u8) -> Result<i64, MimirError> {
         let our_pubkey = crate::crypto::pubkey_of(sk);
 
         // GET_NONCE first.
@@ -191,6 +194,9 @@ impl MediatorClient {
         write_tlv_str(&mut payload, TAG_CHAT_DESC, description);
         if let Some(av) = avatar {
             write_tlv(&mut payload, TAG_CHAT_AVATAR, av);
+        }
+        if flags != 0 {
+            write_tlv_u8(&mut payload, TAG_PERMS, flags);
         }
 
         let resp = self.request(CMD_CREATE_CHAT, &payload).await?;
@@ -274,14 +280,71 @@ impl MediatorClient {
         Ok(())
     }
 
-    /// Returns the server's last message ID for the chat (used to detect missed messages).
-    pub async fn subscribe(&self, chat_id: i64) -> Result<i64, MimirError> {
+    /// Subscribe to live pushes. Returns the server's last message ID (used to
+    /// detect missed messages) plus the chat's subscriber/online counts.
+    ///
+    /// The counts are absent from servers older than channel support, and read
+    /// back as 0 there.
+    pub async fn subscribe(&self, chat_id: i64) -> Result<SubscribeInfo, MimirError> {
         let mut p = Vec::new();
         write_tlv_i64(&mut p, TAG_CHAT_ID, chat_id);
         let resp = self.request(CMD_SUBSCRIBE, &p).await?;
         if resp.status != STATUS_OK { return Err(resp.into_error("subscribe")); }
         let tlvs = parse_tlvs(&resp.payload)?;
-        tlvs.get_i64(TAG_MESSAGE_ID)
+        Ok(SubscribeInfo {
+            last_id:     tlvs.get_i64(TAG_MESSAGE_ID)?,
+            subscribers: tlvs.get_u32(TAG_COUNT).unwrap_or(0),
+            online:      tlvs.get_u32(TAG_ONLINE).unwrap_or(0),
+        })
+    }
+
+    /// `CMD_JOIN_CHAT` — self-service join of a public channel. The shared key
+    /// is not involved: it travels in the invite link, never through the
+    /// mediator.
+    pub async fn join_chat(&self, chat_id: i64) -> Result<ChannelInfo, MimirError> {
+        let mut p = Vec::new();
+        write_tlv_i64(&mut p, TAG_CHAT_ID, chat_id);
+        let resp = self.request(CMD_JOIN_CHAT, &p).await?;
+        if resp.status != STATUS_OK { return Err(resp.into_error("joinChat")); }
+        Self::parse_channel_info(&resp.payload, chat_id)
+    }
+
+    /// `CMD_GET_CHAT_INFO` — describe a public channel without joining it.
+    /// Public channels only; anything else is refused by the mediator.
+    pub async fn get_chat_info(&self, chat_id: i64) -> Result<ChannelInfo, MimirError> {
+        let mut p = Vec::new();
+        write_tlv_i64(&mut p, TAG_CHAT_ID, chat_id);
+        let resp = self.request(CMD_GET_CHAT_INFO, &p).await?;
+        if resp.status != STATUS_OK { return Err(resp.into_error("getChatInfo")); }
+        Self::parse_channel_info(&resp.payload, chat_id)
+    }
+
+    fn parse_channel_info(payload: &[u8], chat_id: i64) -> Result<ChannelInfo, MimirError> {
+        let tlvs = parse_tlvs(payload)?;
+        let avatar = tlvs.get(&TAG_CHAT_AVATAR).filter(|v| !v.is_empty()).cloned();
+        Ok(ChannelInfo {
+            chat_id:      tlvs.get_i64(TAG_CHAT_ID).unwrap_or(chat_id),
+            name:         tlvs.get(&TAG_CHAT_NAME).map(|v| String::from_utf8_lossy(v).into_owned()).unwrap_or_default(),
+            description:  tlvs.get(&TAG_CHAT_DESC).map(|v| String::from_utf8_lossy(v).into_owned()).unwrap_or_default(),
+            avatar,
+            owner_pubkey: tlvs.get(&TAG_PUBKEY).cloned().unwrap_or_default(),
+            flags:        tlvs.get_u8(TAG_PERMS).unwrap_or(CHAT_FLAG_CHANNEL | CHAT_FLAG_PUBLIC),
+            subscribers:  tlvs.get_u32(TAG_COUNT).unwrap_or(0),
+        })
+    }
+
+    /// `CMD_GET_CHAT_STATS` — subscriber and online counts.
+    pub async fn get_chat_stats(&self, chat_id: i64) -> Result<ChatStats, MimirError> {
+        let mut p = Vec::new();
+        write_tlv_i64(&mut p, TAG_CHAT_ID, chat_id);
+        let resp = self.request(CMD_GET_CHAT_STATS, &p).await?;
+        if resp.status != STATUS_OK { return Err(resp.into_error("getChatStats")); }
+        let tlvs = parse_tlvs(&resp.payload)?;
+        Ok(ChatStats {
+            chat_id,
+            subscribers: tlvs.get_u32(TAG_COUNT).unwrap_or(0),
+            online:      tlvs.get_u32(TAG_ONLINE).unwrap_or(0),
+        })
     }
 
     /// Returns `(message_id, guid)`.
@@ -632,9 +695,11 @@ impl MediatorClient {
             tlvs.opt_bytes(TAG_CHAT_DESC).unwrap_or_default()
         ).unwrap_or_default();
         let avatar     = tlvs.opt_bytes(TAG_CHAT_AVATAR);
+        // Absent on mediators older than channel support: read as 0 = group.
+        let flags      = tlvs.get_u8(TAG_PERMS).unwrap_or(0);
         let enc_data   = tlvs.opt_bytes(TAG_INVITE_DATA).unwrap_or_default();
 
-        listener.on_push_invite(invite_id, chat_id, from, timestamp, name, desc, avatar, enc_data, self.mediator_pubkey.to_vec());
+        listener.on_push_invite(invite_id, chat_id, from, timestamp, name, desc, avatar, flags, enc_data, self.mediator_pubkey.to_vec());
     }
 
     async fn handle_member_info_request(&self,payload:  Vec<u8>, listener: &dyn MediatorEventListener) {

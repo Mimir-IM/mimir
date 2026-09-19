@@ -77,7 +77,10 @@ pub fn create_schema(conn: &Connection) -> Result<(), MimirError> {
             last_msg_id         INTEGER NOT NULL DEFAULT 0,
             unread_count        INTEGER NOT NULL DEFAULT 0,
             muted               INTEGER NOT NULL DEFAULT 0,
-            read_only           INTEGER NOT NULL DEFAULT 0
+            read_only           INTEGER NOT NULL DEFAULT 0,
+            flags               INTEGER NOT NULL DEFAULT 0,
+            subscriber_count    INTEGER NOT NULL DEFAULT 0,
+            online_count        INTEGER NOT NULL DEFAULT 0
         );
 
         CREATE TABLE IF NOT EXISTS group_members (
@@ -127,7 +130,8 @@ pub fn create_schema(conn: &Connection) -> Result<(), MimirError> {
             chat_avatar     TEXT    NOT NULL DEFAULT '',
             encrypted_data  BLOB    NOT NULL,
             status          INTEGER NOT NULL DEFAULT 0,
-            mediator_pubkey BLOB    NOT NULL DEFAULT x''
+            mediator_pubkey BLOB    NOT NULL DEFAULT x'',
+            flags           INTEGER NOT NULL DEFAULT 0
         );
 
         CREATE TABLE IF NOT EXISTS contact_requests (
@@ -211,6 +215,12 @@ pub fn create_schema(conn: &Connection) -> Result<(), MimirError> {
     // above handles fresh DBs; existing DBs need explicit ADD COLUMN. Check
     // table_info before altering so the call is a no-op on new DBs.
     ensure_column(conn, "group_invites", "mediator_pubkey", "BLOB NOT NULL DEFAULT x''")?;
+    // Chat kind + cached counts, added with channels. `flags` mirrors the
+    // mediator's own chat flags byte (1 = channel, 2 = public).
+    ensure_column(conn, "group_chats", "flags", "INTEGER NOT NULL DEFAULT 0")?;
+    ensure_column(conn, "group_chats", "subscriber_count", "INTEGER NOT NULL DEFAULT 0")?;
+    ensure_column(conn, "group_chats", "online_count", "INTEGER NOT NULL DEFAULT 0")?;
+    ensure_column(conn, "group_invites", "flags", "INTEGER NOT NULL DEFAULT 0")?;
 
     // One-shot fix-ups. Each is wrapped in a fixup_version check so it runs
     // at most once per DB even after subsequent schema changes.

@@ -37,17 +37,20 @@ pub const CMD_PING:                 u8 = 0x03;
 pub const CMD_CREATE_CHAT:          u8 = 0x10;
 pub const CMD_DELETE_CHAT:          u8 = 0x11;
 pub const CMD_UPDATE_CHAT_INFO:     u8 = 0x12;
+pub const CMD_GET_CHAT_INFO:        u8 = 0x13;
 
 pub const CMD_ADD_USER:             u8 = 0x20;
 pub const CMD_DELETE_USER:          u8 = 0x21;
 pub const CMD_LEAVE_CHAT:           u8 = 0x22;
 pub const CMD_GET_USER_CHATS:       u8 = 0x23;
+pub const CMD_JOIN_CHAT:            u8 = 0x24;
 
 pub const CMD_SEND_MESSAGE:         u8 = 0x30;
 pub const CMD_DELETE_MESSAGE:       u8 = 0x31;
 pub const CMD_GET_LAST_MESSAGE_ID:  u8 = 0x33;
 pub const CMD_SUBSCRIBE:            u8 = 0x35;
 pub const CMD_GET_MESSAGES_SINCE:   u8 = 0x36;
+pub const CMD_GET_CHAT_STATS:       u8 = 0x37;
 
 pub const CMD_SEND_INVITE:          u8 = 0x40;
 pub const CMD_INVITE_RESPONSE:      u8 = 0x42;
@@ -57,6 +60,15 @@ pub const CMD_UPDATE_MEMBER_INFO:   u8 = 0x50;
 pub const CMD_GET_MEMBERS_INFO:     u8 = 0x52;
 pub const CMD_GET_MEMBERS:          u8 = 0x53;
 pub const CMD_CHANGE_MEMBER_STATUS: u8 = 0x55;
+
+// ── Chat kind flags (settings_<id>.perms_flags on the mediator) ──────────────
+
+/// Broadcast-only chat: the owner posts, everyone else is read-only. No
+/// presence, no member list, no member info — see `CMD_GET_CHAT_STATS`.
+pub const CHAT_FLAG_CHANNEL: u8 = 0x01;
+/// Anyone holding the invite link may join without an invite. Only valid
+/// together with `CHAT_FLAG_CHANNEL`.
+pub const CHAT_FLAG_PUBLIC:  u8 = 0x02;
 
 // ── Push "command" IDs (appear in reqId field of server-initiated frames) ─────
 

@@ -76,6 +76,38 @@ pub struct GroupMemberInfo {
     pub timestamp:      i64,
 }
 
+/// Subscriber and online counts for a chat. For a channel these are the only
+/// membership facts the mediator will disclose — the subscriber list itself is
+/// never served to anyone, the owner included.
+#[derive(Debug, Clone)]
+pub struct ChatStats {
+    pub chat_id:     i64,
+    pub subscribers: u32,
+    pub online:      u32,
+}
+
+/// A public channel as the mediator describes it — returned both when we look
+/// one up by link and when we join it.
+#[derive(Debug, Clone)]
+pub struct ChannelInfo {
+    pub chat_id:      i64,
+    pub name:         String,
+    pub description:  String,
+    pub avatar:       Option<Vec<u8>>,
+    pub owner_pubkey: Vec<u8>,
+    pub flags:        u8,
+    pub subscribers:  u32,
+}
+
+/// Result of `CMD_SUBSCRIBE`: the server's last message id plus the counts
+/// that ride along so opening a chat needs no extra round-trip.
+#[derive(Debug, Clone)]
+pub struct SubscribeInfo {
+    pub last_id:     i64,
+    pub subscribers: u32,
+    pub online:      u32,
+}
+
 /// File metadata returned by `FilesNode::file_info`.
 #[derive(Debug, Clone)]
 pub struct FileInfo {

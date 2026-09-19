@@ -71,7 +71,7 @@ impl MediatorEventListener for InternalMediatorHandler {
     fn on_push_invite(
         &self, invite_id: i64, chat_id: i64, from_pubkey: Vec<u8>,
         timestamp: i64, chat_name: String, chat_desc: String,
-        chat_avatar: Option<Vec<u8>>, encrypted_data: Vec<u8>,
+        chat_avatar: Option<Vec<u8>>, chat_flags: u8, encrypted_data: Vec<u8>,
         mediator_pubkey: Vec<u8>,
     ) {
         // A UNIQUE-constraint failure means we already saved this invite on an
@@ -80,7 +80,7 @@ impl MediatorEventListener for InternalMediatorHandler {
         let should_ack = match self.inner.storage.save_group_invite(
             chat_id, invite_id, from_pubkey.clone(), timestamp,
             chat_name, chat_desc, chat_avatar, encrypted_data,
-            mediator_pubkey.clone(),
+            mediator_pubkey.clone(), chat_flags as i32,
         ) {
             Ok(id) => {
                 self.inner.listener().on_group_invite_received(id, chat_id, from_pubkey);
@@ -229,6 +229,10 @@ fn handle_push_message(
 
     // Dedup check.
     if inner.storage.check_group_message_exists(chat_id, payload.guid) {
+        return;
+    }
+
+    if !super::verify_group_author(&chat, &author, &payload) {
         return;
     }
 

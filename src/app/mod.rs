@@ -24,7 +24,8 @@ use crate::mediator::MediatorNode;
 use crate::messages;
 use crate::peer::PeerNode;
 use crate::storage::*;
-use crate::types::{AndroidNetworkInterface, YggPeerInfo};
+use crate::mediator::protocol::{CHAT_FLAG_CHANNEL, CHAT_FLAG_PUBLIC};
+use crate::types::{AndroidNetworkInterface, ChannelInfo, ChatStats, YggPeerInfo};
 use crate::MimirError;
 
 pub use inner::AppEventListener;
@@ -36,6 +37,67 @@ use inner::AppInner;
 /// Callers interact through a simplified API and receive events via AppEventListener.
 pub struct MimirApp {
     inner: Arc<AppInner>,
+}
+
+/// Turn a stored 32-byte account seed into a usable Ed25519 signing key.
+fn seed_to_signing_key(seed: &[u8]) -> Result<ed25519_dalek::SigningKey, MimirError> {
+    let bytes: [u8; 32] = seed.try_into()
+        .map_err(|_| MimirError::Crypto(format!("account seed must be 32 bytes, got {}", seed.len())))?;
+    Ok(ed25519_dalek::SigningKey::from_bytes(&bytes))
+}
+
+/// Check that a group/channel post really came from the author the mediator
+/// named.
+///
+/// The mediator stamps authorship from the authenticated connection, so the
+/// signature is what stops a server that holds the shared key from posting as
+/// somebody else. A public channel hands that key to everyone including the
+/// server, which is exactly why channel posts must be signed: an unsigned or
+/// badly-signed one is dropped. Groups keep accepting unsigned posts, because
+/// clients older than this still send them.
+pub(crate) fn verify_group_author(
+    chat: &StoredGroupChat, author: &[u8], payload: &messages::GroupPayload,
+) -> bool {
+    let chat_id = chat.chat_id;
+    let author32: [u8; 32] = match author.try_into() {
+        Ok(a) => a,
+        Err(_) => return !chat.is_channel,
+    };
+
+    // In a channel only the owner speaks. Without this, a mediator could mint
+    // a key, sign a post with it and have every subscriber accept it as a
+    // genuine (if unfamiliar) author. `owner_pubkey` is empty only for chats
+    // joined before it was recorded; there, the signature alone has to do.
+    if chat.is_channel && chat.owner_pubkey.len() == 32 && chat.owner_pubkey != author {
+        tracing::warn!(
+            "chat {chat_id}: dropping channel post guid={} from non-owner {}",
+            payload.guid, hex::encode(&author32[..4]),
+        );
+        return false;
+    }
+
+    let sig = match payload.signature.as_deref() {
+        Some(s) => s,
+        None => {
+            if chat.is_channel {
+                tracing::warn!("chat {chat_id}: dropping unsigned channel post guid={}", payload.guid);
+            }
+            return !chat.is_channel;
+        }
+    };
+    let bytes = messages::group_signing_bytes(
+        chat_id, payload.guid, payload.send_time, payload.msg_type, &payload.data,
+    );
+    match crypto::verify(&author32, &bytes, sig) {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::warn!(
+                "chat {chat_id}: bad signature on post guid={} from {}: {e}",
+                payload.guid, hex::encode(&author32[..4]),
+            );
+            false
+        }
+    }
 }
 
 impl MimirApp {
@@ -51,7 +113,7 @@ impl MimirApp {
         let storage = MimirStorage::new(data_dir.clone())?;
 
         // Load or create account.
-        let (_signing_key, pubkey) = match storage.get_account_privkey(1) {
+        let (signing_key_seed, pubkey) = match storage.get_account_privkey(1) {
             Some(sk) => {
                 let kp = identity::keypair_from_seed(sk)?;
                 (kp.private_key, kp.public_key)
@@ -82,6 +144,7 @@ impl MimirApp {
             files_node: OnceLock::new(),
             call_client: OnceLock::new(),
             subscribed_chats: Mutex::new(HashSet::new()),
+            signing_key: seed_to_signing_key(&signing_key_seed)?,
             my_pubkey: pubkey.clone(),
             block_stranger_contact_requests: std::sync::atomic::AtomicBool::new(false),
             // Real caps are seeded from AppConfig in `start`; until then use the
@@ -516,6 +579,26 @@ impl MimirApp {
     /// mediator is registered as a side effect, so a chat can be created on a
     /// freshly-typed pubkey without a separate `add_mediator` call.
     pub fn create_group(&self, mediator_pubkey: Vec<u8>, name: String, description: String, avatar: Option<Vec<u8>>) -> Result<i64, MimirError> {
+        self.create_chat_of_kind(mediator_pubkey, name, description, avatar, 0)
+    }
+
+    /// Create a channel: a broadcast chat where only we can post.
+    ///
+    /// A `public` channel can be joined by anyone holding its invite link;
+    /// a private one is joined through an invite, exactly like a group. In
+    /// both cases the shared key stays out of the mediator's hands — for a
+    /// public channel it rides in the link fragment, and the mediator can
+    /// therefore read the posts. Signatures, not secrecy, are what make a
+    /// channel's posts trustworthy.
+    pub fn create_channel(&self, mediator_pubkey: Vec<u8>, name: String, description: String, avatar: Option<Vec<u8>>, public: bool) -> Result<i64, MimirError> {
+        let mut flags = CHAT_FLAG_CHANNEL;
+        if public {
+            flags |= CHAT_FLAG_PUBLIC;
+        }
+        self.create_chat_of_kind(mediator_pubkey, name, description, avatar, flags)
+    }
+
+    fn create_chat_of_kind(&self, mediator_pubkey: Vec<u8>, name: String, description: String, avatar: Option<Vec<u8>>, flags: u8) -> Result<i64, MimirError> {
         let mediator = self.inner.mediator().ok_or(MimirError::Connection("no mediator".into()))?;
         if mediator_pubkey.len() != 32 {
             return Err(MimirError::Protocol("mediator pubkey must be 32 bytes".into()));
@@ -524,11 +607,11 @@ impl MimirApp {
         let _ = self.inner.storage.add_mediator(mediator_pk.clone(), String::new());
 
         let shared_key = crypto::generate_shared_key();
-        let chat_id = mediator.create_chat(mediator_pk.clone(), name.clone(), description.clone(), avatar.clone())?;
+        let chat_id = mediator.create_chat(mediator_pk.clone(), name.clone(), description.clone(), avatar.clone(), flags)?;
 
         self.inner.storage.save_group_chat(
             chat_id, name, description, avatar,
-            mediator_pk.clone(), self.inner.my_pubkey.clone(), shared_key,
+            mediator_pk.clone(), self.inner.my_pubkey.clone(), shared_key, flags as i32,
         )?;
 
         // Subscribe.
@@ -541,6 +624,69 @@ impl MimirApp {
         Ok(chat_id)
     }
 
+    /// Look up a public channel by link without joining it, so the user can
+    /// see what they are being offered before committing. Reaching the
+    /// mediator already exposes our key to its operator, but nothing is
+    /// stored and no membership row is created.
+    pub fn preview_public_channel(&self, mediator_pubkey: Vec<u8>, chat_id: i64) -> Result<ChannelInfo, MimirError> {
+        let mediator = self.inner.mediator().ok_or(MimirError::Connection("no mediator".into()))?;
+        if mediator_pubkey.len() != 32 {
+            return Err(MimirError::Protocol("mediator pubkey must be 32 bytes".into()));
+        }
+        mediator.get_chat_info(mediator_pubkey, chat_id)
+    }
+
+    /// Join a public channel from an invite link.
+    ///
+    /// `shared_key` comes from the link fragment; the mediator never sees it
+    /// from us. Returns the chat id, which equals the one in the link.
+    /// Joining a channel we already have is a no-op that re-subscribes.
+    pub fn join_public_channel(&self, mediator_pubkey: Vec<u8>, chat_id: i64, shared_key: Vec<u8>) -> Result<i64, MimirError> {
+        let mediator = self.inner.mediator().ok_or(MimirError::Connection("no mediator".into()))?;
+        if mediator_pubkey.len() != 32 {
+            return Err(MimirError::Protocol("mediator pubkey must be 32 bytes".into()));
+        }
+        if shared_key.len() != 32 {
+            return Err(MimirError::Protocol("shared key must be 32 bytes".into()));
+        }
+        let mediator_pk = mediator_pubkey;
+        let _ = self.inner.storage.add_mediator(mediator_pk.clone(), String::new());
+
+        let info = mediator.join_chat(mediator_pk.clone(), chat_id)?;
+
+        self.inner.storage.save_group_chat(
+            info.chat_id, info.name, info.description, info.avatar,
+            mediator_pk.clone(), info.owner_pubkey, shared_key,
+            (info.flags | CHAT_FLAG_CHANNEL | CHAT_FLAG_PUBLIC) as i32,
+        )?;
+        // We are a subscriber, never a poster.
+        let _ = self.inner.storage.set_group_chat_read_only(info.chat_id, true);
+        let _ = self.inner.storage.set_group_chat_counts(info.chat_id, info.subscribers as i32, 0);
+
+        let inner = self.inner.clone();
+        let mpk = mediator_pk.clone();
+        std::thread::spawn(move || {
+            group_ops::subscribe_and_sync(&inner, chat_id, &mpk);
+        });
+
+        Ok(info.chat_id)
+    }
+
+    /// Ask the mediator for a chat's current subscriber/online counts and
+    /// cache them. The counts are pulled, never pushed: at channel scale,
+    /// broadcasting every join would be the fanout channels exist to avoid.
+    pub fn refresh_chat_stats(&self, chat_id: i64) -> Result<ChatStats, MimirError> {
+        let mediator = self.inner.mediator().ok_or(MimirError::Connection("no mediator".into()))?;
+        let chat = self.inner.storage.get_group_chat(chat_id)
+            .ok_or(MimirError::Io(format!("chat {chat_id} not found")))?;
+        let stats = mediator.get_chat_stats(chat.mediator_pubkey, chat_id)?;
+        let _ = self.inner.storage.set_group_chat_counts(
+            chat_id, stats.subscribers as i32, stats.online as i32,
+        );
+        self.inner.listener().on_chat_stats(chat_id, stats.subscribers, stats.online);
+        Ok(stats)
+    }
+
     pub fn send_group_message(
         &self, chat_id: i64, guid: i64, reply_to: i64,
         send_time: i64, msg_type: i32, data: Vec<u8>,
@@ -549,8 +695,11 @@ impl MimirApp {
         let chat = self.inner.storage.get_group_chat(chat_id)
             .ok_or(MimirError::Io(format!("chat {chat_id} not found")))?;
 
-        // Serialize and encrypt.
-        let serialized = messages::serialize_group_payload(guid, reply_to, send_time, 0, msg_type, data.clone());
+        // Serialize (signed, so the mediator cannot forge authorship) and encrypt.
+        let signature = self.inner.sign_group_message(chat_id, guid, send_time, msg_type, &data);
+        let serialized = messages::serialize_group_payload_signed(
+            guid, reply_to, send_time, 0, msg_type, data.clone(), Some(&signature),
+        );
         let encrypted = crypto::encrypt_message_internal(&serialized, &chat.shared_key)?;
 
         // Store locally first.
@@ -672,11 +821,21 @@ impl MimirApp {
             std::fs::read(self.inner.storage.resolve_avatar_path(&invite.chat_avatar)).ok()
         };
 
+        // Only an owner/admin/mod can send an invite, and a channel has no
+        // admins in v1 — so for a channel the inviter is the owner, and
+        // recording them is what lets us reject forged posts later.
+        let is_channel_invite = invite.flags & CHAT_FLAG_CHANNEL as i32 != 0;
+        let owner_pubkey = if is_channel_invite { invite.from_pubkey.clone() } else { vec![] };
+
         // Save chat and subscribe.
         self.inner.storage.save_group_chat(
             chat_id, invite.chat_name.clone(), invite.chat_description.clone(),
-            avatar_bytes, mediator_pk.clone(), vec![], shared_key,
+            avatar_bytes, mediator_pk.clone(), owner_pubkey, shared_key, invite.flags,
         )?;
+        // Joining a channel by invite makes us a subscriber, not a poster.
+        if is_channel_invite {
+            let _ = self.inner.storage.set_group_chat_read_only(chat_id, true);
+        }
         self.inner.storage.update_invite_status(invite_id, 1)?;
 
         let inner = self.inner.clone();
@@ -1126,8 +1285,8 @@ impl MimirApp {
     }
 
     // Group chats
-    pub fn save_group_chat(&self, chat_id: i64, name: String, description: String, avatar_bytes: Option<Vec<u8>>, mediator_pubkey: Vec<u8>, owner_pubkey: Vec<u8>, shared_key: Vec<u8>) -> Result<(), MimirError> {
-        self.inner.storage.save_group_chat(chat_id, name, description, avatar_bytes, mediator_pubkey, owner_pubkey, shared_key)
+    pub fn save_group_chat(&self, chat_id: i64, name: String, description: String, avatar_bytes: Option<Vec<u8>>, mediator_pubkey: Vec<u8>, owner_pubkey: Vec<u8>, shared_key: Vec<u8>, flags: i32) -> Result<(), MimirError> {
+        self.inner.storage.save_group_chat(chat_id, name, description, avatar_bytes, mediator_pubkey, owner_pubkey, shared_key, flags)
     }
     pub fn update_group_chat_name(&self, chat_id: i64, name: String) -> Result<(), MimirError> {
         self.inner.storage.update_group_chat_name(chat_id, name)
@@ -1262,8 +1421,8 @@ impl MimirApp {
     }
 
     // Invites
-    pub fn save_group_invite(&self, chat_id: i64, invite_id: i64, from_pubkey: Vec<u8>, timestamp: i64, name: String, description: String, avatar_bytes: Option<Vec<u8>>, encrypted_data: Vec<u8>, mediator_pubkey: Vec<u8>) -> Result<i64, MimirError> {
-        self.inner.storage.save_group_invite(chat_id, invite_id, from_pubkey, timestamp, name, description, avatar_bytes, encrypted_data, mediator_pubkey)
+    pub fn save_group_invite(&self, chat_id: i64, invite_id: i64, from_pubkey: Vec<u8>, timestamp: i64, name: String, description: String, avatar_bytes: Option<Vec<u8>>, encrypted_data: Vec<u8>, mediator_pubkey: Vec<u8>, flags: i32) -> Result<i64, MimirError> {
+        self.inner.storage.save_group_invite(chat_id, invite_id, from_pubkey, timestamp, name, description, avatar_bytes, encrypted_data, mediator_pubkey, flags)
     }
     pub fn update_invite_status(&self, invite_id: i64, status: i32) -> Result<(), MimirError> {
         self.inner.storage.update_invite_status(invite_id, status)

@@ -227,8 +227,9 @@ impl MimirApp {
             .ok_or(MimirError::Connection("no mediator".into()))?;
         let chat = self.inner.storage.get_group_chat(chat_id)
             .ok_or(MimirError::Io(format!("chat {chat_id} not found")))?;
-        let serialized = messages::serialize_group_payload(
-            guid, reply_to, send_time, 0, msg_type, final_data,
+        let signature = self.inner.sign_group_message(chat_id, guid, send_time, msg_type, &final_data);
+        let serialized = messages::serialize_group_payload_signed(
+            guid, reply_to, send_time, 0, msg_type, final_data, Some(&signature),
         );
         let encrypted = crypto::encrypt_message_internal(&serialized, &chat.shared_key)?;
         let server_id = mediator.send_group_message(

@@ -31,4 +31,4 @@ pub use storage::{StoredAccount, StoredContact, PeerAddress, StoredMessage, Stor
 pub use files::FilesNode;
 pub use mediator::MediatorNode;
 pub use peer::PeerNode;
-pub use types::{AndroidNetworkInterface, CallStatus, ContactInfo, FileInfo, GroupCallParticipant, GroupCallSession, GroupMember, GroupMemberInfo, GroupMessage, MemberInfoData, YggPeerInfo};
+pub use types::{AndroidNetworkInterface, CallStatus, ChannelInfo, ChatStats, ContactInfo, FileInfo, GroupCallParticipant, GroupCallSession, GroupMember, GroupMemberInfo, GroupMessage, MemberInfoData, YggPeerInfo};

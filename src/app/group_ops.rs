@@ -42,13 +42,23 @@ pub(crate) fn subscribe_and_sync(inner: &AppInner, chat_id: i64, mediator_pubkey
         }
     }
 
+    let is_channel = inner.storage.get_group_chat(chat_id).map(|c| c.is_channel).unwrap_or(false);
+
     info!("subscribing to group {chat_id}…");
     match mediator.subscribe(mediator_pubkey.to_vec(), chat_id) {
-        Ok(server_last_id) => {
-            info!("group {chat_id}: SUBSCRIBED (server_last_id={server_last_id})");
+        Ok(info) => {
+            info!("group {chat_id}: SUBSCRIBED (server_last_id={})", info.last_id);
             inner.listener().on_group_chat_status(chat_id, "SUBSCRIBED".into());
-            sync_initial_members(inner, chat_id, mediator_pubkey);
-            std::thread::sleep(std::time::Duration::from_millis(500));
+            let _ = inner.storage.set_group_chat_counts(
+                chat_id, info.subscribers as i32, info.online as i32,
+            );
+            inner.listener().on_chat_stats(chat_id, info.subscribers, info.online);
+            // A channel has no member list to sync and no presence to track —
+            // that is the whole point of the kind, at 2000+ subscribers.
+            if !is_channel {
+                sync_initial_members(inner, chat_id, mediator_pubkey);
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
             sync_missed_messages(inner, chat_id, mediator_pubkey);
             resend_undelivered(inner, chat_id, mediator_pubkey);
         }
@@ -160,6 +170,9 @@ fn sync_initial_members(inner: &AppInner, chat_id: i64, mediator_pubkey: &[u8]) 
     inner.listener().on_group_members_changed(chat_id);
 }
 
+/// How many recent posts a brand-new channel subscriber pulls on first sync.
+const INITIAL_CHANNEL_HISTORY: i64 = 50;
+
 fn now_ms() -> i64 {
     use std::time::{SystemTime, UNIX_EPOCH};
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
@@ -179,9 +192,16 @@ fn sync_missed_messages(inner: &AppInner, chat_id: i64, mediator_pubkey: &[u8]) 
         Ok(id) => id,
         Err(e) => { warn!("get_last_message_id failed: {e}"); return; }
     };
-    let local_last = inner.storage.get_max_server_msg_id(chat_id);
+    let mut local_last = inner.storage.get_max_server_msg_id(chat_id);
     if local_last >= server_last {
         return;
+    }
+
+    // A fresh channel subscriber must not page through the entire archive:
+    // a channel is append-only and never pruned, so start near the end and
+    // let the UI fetch older posts on scroll.
+    if chat.is_channel && local_last == 0 {
+        local_last = (server_last - INITIAL_CHANNEL_HISTORY).max(0);
     }
 
     info!("Syncing chat {chat_id}: local={local_last}, server={server_last}");
@@ -194,7 +214,7 @@ fn sync_missed_messages(inner: &AppInner, chat_id: i64, mediator_pubkey: &[u8]) 
         let batch_len = batch.len();
         for msg in batch {
             let mid = msg.message_id;
-            process_synced_message(inner, chat_id, &chat.shared_key, &chat.mediator_pubkey, msg);
+            process_synced_message(inner, &chat, msg);
             from_id = from_id.max(mid);
         }
         if batch_len < 100 {
@@ -204,11 +224,14 @@ fn sync_missed_messages(inner: &AppInner, chat_id: i64, mediator_pubkey: &[u8]) 
 }
 
 fn process_synced_message(
-    inner: &AppInner, chat_id: i64, shared_key: &[u8],
-    mediator_pubkey: &[u8], msg: crate::types::GroupMessage,
+    inner: &AppInner, chat: &crate::storage::StoredGroupChat,
+    msg: crate::types::GroupMessage,
 ) {
+    let chat_id = chat.chat_id;
+    let shared_key = &chat.shared_key;
+    let mediator_pubkey = &chat.mediator_pubkey;
     // System message check.
-    if msg.author == mediator_pubkey {
+    if &msg.author == mediator_pubkey {
         handle_synced_system_msg(inner, chat_id, &msg);
         return;
     }
@@ -224,6 +247,10 @@ fn process_synced_message(
     };
 
     if inner.storage.check_group_message_exists(chat_id, payload.guid) {
+        return;
+    }
+
+    if !super::verify_group_author(chat, &msg.author, &payload) {
         return;
     }
 
@@ -280,8 +307,9 @@ pub(crate) fn resend_undelivered(inner: &AppInner, chat_id: i64, mediator_pubkey
     let undelivered = inner.storage.get_undelivered_group_messages(chat_id);
     for msg in undelivered {
         let data = msg.data.unwrap_or_default();
-        let serialized = messages::serialize_group_payload(
-            msg.guid, msg.reply_to, msg.send_time, 0, msg.msg_type, data,
+        let signature = inner.sign_group_message(chat_id, msg.guid, msg.send_time, msg.msg_type, &data);
+        let serialized = messages::serialize_group_payload_signed(
+            msg.guid, msg.reply_to, msg.send_time, 0, msg.msg_type, data, Some(&signature),
         );
         let encrypted = match crypto::encrypt_message_internal(&serialized, &chat.shared_key) {
             Ok(e) => e,

@@ -145,6 +145,29 @@ pub struct GroupPayload {
     pub edit_time: i64,
     pub msg_type: i32,
     pub data: Vec<u8>,
+    /// Author's Ed25519 signature over [`group_signing_bytes`], if the sender
+    /// produced one. Absent from every message written before channels, and
+    /// from any client that does not sign.
+    pub signature: Option<Vec<u8>>,
+}
+
+/// Bytes an author signs to prove a group/channel post is theirs.
+///
+/// The mediator stamps authorship from the authenticated connection, so
+/// without this a server that holds the shared key — which is every server
+/// hosting a *public* channel, since the key travels in the invite link —
+/// could post as the channel owner. Domain-separated and bound to the chat so
+/// a signature cannot be replayed into another chat.
+pub fn group_signing_bytes(chat_id: i64, guid: i64, send_time: i64, msg_type: i32, data: &[u8]) -> Vec<u8> {
+    use sha2::{Digest, Sha256};
+    let mut out = Vec::with_capacity(18 + 8 + 8 + 8 + 4 + 32);
+    out.extend_from_slice(b"mimir-group-msg-v1");
+    out.extend_from_slice(&chat_id.to_be_bytes());
+    out.extend_from_slice(&guid.to_be_bytes());
+    out.extend_from_slice(&send_time.to_be_bytes());
+    out.extend_from_slice(&msg_type.to_be_bytes());
+    out.extend_from_slice(&Sha256::digest(data));
+    out
 }
 
 /// Serialize a group payload into the wire format.
@@ -162,6 +185,21 @@ pub fn serialize_group_payload(
     msg_type: i32,
     data: Vec<u8>,
 ) -> Vec<u8> {
+    serialize_group_payload_signed(guid, reply_to, send_time, edit_time, msg_type, data, None)
+}
+
+/// Same wire format, with the author's signature carried in the JSON envelope
+/// as `sig` (base64). Older clients ignore the unknown field, so signing is
+/// backwards compatible.
+pub fn serialize_group_payload_signed(
+    guid: i64,
+    reply_to: i64,
+    send_time: i64,
+    edit_time: i64,
+    msg_type: i32,
+    data: Vec<u8>,
+    signature: Option<&[u8]>,
+) -> Vec<u8> {
     let mut json = serde_json::json!({
         "guid": guid,
         "sendTime": send_time,
@@ -175,6 +213,9 @@ pub fn serialize_group_payload(
     }
     if !data.is_empty() {
         json["payloadSize"] = serde_json::json!(data.len());
+    }
+    if let Some(sig) = signature {
+        json["sig"] = serde_json::json!(b64_encode(sig));
     }
 
     let json_bytes = json.to_string().into_bytes();
@@ -234,6 +275,8 @@ pub fn deserialize_group_payload(data: Vec<u8>) -> Result<GroupPayload, MimirErr
         vec![]
     };
 
+    let signature = json["sig"].as_str().and_then(b64_decode);
+
     Ok(GroupPayload {
         guid,
         reply_to,
@@ -241,7 +284,49 @@ pub fn deserialize_group_payload(data: Vec<u8>) -> Result<GroupPayload, MimirErr
         edit_time,
         msg_type,
         data: payload,
+        signature,
     })
+}
+
+// Standard base64, no padding dependency beyond what we emit ourselves.
+const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+fn b64_encode(data: &[u8]) -> String {
+    let mut out = String::with_capacity((data.len() + 2) / 3 * 4);
+    for chunk in data.chunks(3) {
+        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+        out.push(B64[(n >> 18) as usize & 63] as char);
+        out.push(B64[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 { B64[(n >> 6) as usize & 63] as char } else { '=' });
+        out.push(if chunk.len() > 2 { B64[n as usize & 63] as char } else { '=' });
+    }
+    out
+}
+
+fn b64_decode(s: &str) -> Option<Vec<u8>> {
+    let mut acc: u32 = 0;
+    let mut bits = 0;
+    let mut out = Vec::with_capacity(s.len() / 4 * 3);
+    for c in s.bytes() {
+        if c == b'=' { break; }
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'\n' | b'\r' => continue,
+            _ => return None,
+        } as u32;
+        acc = (acc << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    Some(out)
 }
 
 // ── Validation ───────────────────────────────────────────────────────────────
@@ -553,5 +638,59 @@ mod tests {
         // Starts with '[' not '{'
         let result = validate_message_data(b"[1,2,3]".to_vec(), 1);
         assert_eq!(result, CORRUPTED_MARKER);
+    }
+
+    // ── Signed group payloads ────────────────────────────────────────────
+
+    #[test]
+    fn unsigned_payload_roundtrips_without_signature() {
+        let wire = serialize_group_payload(7, 0, 1234, 0, 1000, b"hi".to_vec());
+        let got = deserialize_group_payload(wire).unwrap();
+        assert_eq!(got.guid, 7);
+        assert_eq!(got.data, b"hi");
+        assert!(got.signature.is_none());
+    }
+
+    #[test]
+    fn signed_payload_roundtrips_and_verifies() {
+        let kp = crate::identity::generate_keypair();
+        let seed: [u8; 32] = kp.private_key.clone().try_into().unwrap();
+        let sk = ed25519_dalek::SigningKey::from_bytes(&seed);
+        let pk: [u8; 32] = kp.public_key.clone().try_into().unwrap();
+
+        let (chat_id, guid, send_time, msg_type) = (42i64, 7i64, 1234i64, 1000i32);
+        let data = b"hello channel".to_vec();
+        let sig = crate::crypto::sign(&sk, &group_signing_bytes(chat_id, guid, send_time, msg_type, &data));
+
+        let wire = serialize_group_payload_signed(guid, 0, send_time, 0, msg_type, data.clone(), Some(&sig));
+        let got = deserialize_group_payload(wire).unwrap();
+
+        assert_eq!(got.data, data);
+        let got_sig = got.signature.expect("signature survives the round-trip");
+        assert_eq!(got_sig, sig);
+        assert!(crate::crypto::verify(
+            &pk, &group_signing_bytes(chat_id, got.guid, got.send_time, got.msg_type, &got.data), &got_sig,
+        ).is_ok());
+    }
+
+    #[test]
+    fn signature_does_not_transfer_to_another_chat() {
+        let kp = crate::identity::generate_keypair();
+        let seed: [u8; 32] = kp.private_key.clone().try_into().unwrap();
+        let sk = ed25519_dalek::SigningKey::from_bytes(&seed);
+        let pk: [u8; 32] = kp.public_key.try_into().unwrap();
+
+        let data = b"post".to_vec();
+        let sig = crate::crypto::sign(&sk, &group_signing_bytes(1, 5, 900, 1000, &data));
+        // Same post, replayed into a different chat: must not verify.
+        assert!(crate::crypto::verify(&pk, &group_signing_bytes(2, 5, 900, 1000, &data), &sig).is_err());
+    }
+
+    #[test]
+    fn base64_roundtrips_every_length() {
+        for len in 0..=64usize {
+            let data: Vec<u8> = (0..len).map(|i| (i * 7 + 3) as u8).collect();
+            assert_eq!(b64_decode(&b64_encode(&data)).unwrap(), data, "len {len}");
+        }
     }
 }

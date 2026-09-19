@@ -10,7 +10,7 @@ impl MimirStorage {
         &self, chat_id: i64, invite_id: i64, from_pubkey: Vec<u8>,
         timestamp: i64, name: String, description: String,
         avatar_bytes: Option<Vec<u8>>, encrypted_data: Vec<u8>,
-        mediator_pubkey: Vec<u8>,
+        mediator_pubkey: Vec<u8>, flags: i32,
     ) -> Result<i64, MimirError> {
         let avatar_path = match avatar_bytes {
             Some(data) if !data.is_empty() => {
@@ -20,9 +20,9 @@ impl MimirStorage {
         };
         let conn = self.db();
         conn.execute(
-            "INSERT INTO group_invites (id, chat_id, from_pubkey, timestamp, chat_name, chat_description, chat_avatar, encrypted_data, mediator_pubkey)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            rusqlite::params![invite_id, chat_id, from_pubkey, timestamp, name, description, avatar_path, encrypted_data, mediator_pubkey],
+            "INSERT INTO group_invites (id, chat_id, from_pubkey, timestamp, chat_name, chat_description, chat_avatar, encrypted_data, mediator_pubkey, flags)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            rusqlite::params![invite_id, chat_id, from_pubkey, timestamp, name, description, avatar_path, encrypted_data, mediator_pubkey, flags],
         ).map_err(|e| MimirError::Io(format!("save_group_invite: {e}")))?;
         Ok(conn.last_insert_rowid())
     }
@@ -30,7 +30,7 @@ impl MimirStorage {
     pub fn get_pending_invites(&self) -> Vec<StoredInvite> {
         let conn = self.db();
         let mut stmt = match conn.prepare(
-            "SELECT id, chat_id, from_pubkey, timestamp, chat_name, chat_description, chat_avatar, encrypted_data, status, mediator_pubkey
+            "SELECT id, chat_id, from_pubkey, timestamp, chat_name, chat_description, chat_avatar, encrypted_data, status, mediator_pubkey, flags
              FROM group_invites WHERE status = 0 ORDER BY timestamp DESC"
         ) {
             Ok(s) => s,
@@ -47,6 +47,7 @@ impl MimirStorage {
             encrypted_data: row.get(7)?,
             status: row.get(8)?,
             mediator_pubkey: row.get(9)?,
+            flags: row.get(10)?,
         })).map(|rows| rows.filter_map(|r| r.ok()).collect()).unwrap_or_default()
     }
 

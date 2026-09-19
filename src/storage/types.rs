@@ -58,6 +58,15 @@ pub struct StoredGroupChat {
     pub unread_count: i32,
     pub muted: bool,
     pub read_only: bool,
+    /// Broadcast-only chat. Only the owner (and any admins) may post; nobody
+    /// is shown a member list and there is no presence.
+    pub is_channel: bool,
+    /// Public channel: joinable by anyone holding the invite link, which
+    /// carries the shared key in its fragment.
+    pub is_public: bool,
+    /// Last known counts from the mediator. 0 until the first subscribe.
+    pub subscriber_count: i32,
+    pub online_count: i32,
 }
 
 pub struct StoredGroupMessage {
@@ -103,6 +112,8 @@ pub struct StoredInvite {
     pub encrypted_data: Vec<u8>,
     pub status: i32,
     pub mediator_pubkey: Vec<u8>,
+    /// Chat kind flags as reported by the mediator (1 = channel, 2 = public).
+    pub flags: i32,
 }
 
 pub struct StoredContactRequest {

@@ -7,7 +7,7 @@ impl MimirStorage {
     pub fn save_group_chat(
         &self, chat_id: i64, name: String, description: String,
         avatar_bytes: Option<Vec<u8>>, mediator_pubkey: Vec<u8>,
-        owner_pubkey: Vec<u8>, shared_key: Vec<u8>,
+        owner_pubkey: Vec<u8>, shared_key: Vec<u8>, flags: i32,
     ) -> Result<(), MimirError> {
         // Both the chat avatar and every member avatar live under
         // group_avatars/<chat_id>/, so deleting the chat is one rm -rf away.
@@ -24,9 +24,9 @@ impl MimirStorage {
         let conn = self.db();
         conn.execute(
             "INSERT OR REPLACE INTO group_chats
-             (chat_id, name, description, avatar, mediator_pubkey, owner_pubkey, shared_key, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)",
-            rusqlite::params![chat_id, name, description, avatar_path, mediator_pubkey, owner_pubkey, shared_key, now],
+             (chat_id, name, description, avatar, mediator_pubkey, owner_pubkey, shared_key, created_at, updated_at, flags)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9)",
+            rusqlite::params![chat_id, name, description, avatar_path, mediator_pubkey, owner_pubkey, shared_key, now, flags],
         ).map_err(|e| MimirError::Io(format!("save_group_chat: {e}")))?;
 
         // A chat existing on a mediator is what makes it "ours", so register it
@@ -52,7 +52,8 @@ impl MimirStorage {
         let conn = self.db();
         conn.query_row(
             "SELECT chat_id, name, description, avatar, mediator_pubkey, owner_pubkey, shared_key,
-                    created_at, updated_at, last_message_time, last_msg_id, unread_count, muted, read_only
+                    created_at, updated_at, last_message_time, last_msg_id, unread_count, muted, read_only,
+                    flags, subscriber_count, online_count
              FROM group_chats WHERE chat_id = ?1",
             [chat_id], |row| read_group_chat(row),
         ).ok()
@@ -62,7 +63,8 @@ impl MimirStorage {
         let conn = self.db();
         let mut stmt = match conn.prepare(
             "SELECT chat_id, name, description, avatar, mediator_pubkey, owner_pubkey, shared_key,
-                    created_at, updated_at, last_message_time, last_msg_id, unread_count, muted, read_only
+                    created_at, updated_at, last_message_time, last_msg_id, unread_count, muted, read_only,
+                    flags, subscriber_count, online_count
              FROM group_chats ORDER BY last_message_time DESC"
         ) {
             Ok(s) => s,
@@ -191,6 +193,15 @@ impl MimirStorage {
         Ok(())
     }
 
+    /// Record the mediator's subscriber/online counts for a chat.
+    pub fn set_group_chat_counts(&self, chat_id: i64, subscribers: i32, online: i32) -> Result<(), MimirError> {
+        self.db().execute(
+            "UPDATE group_chats SET subscriber_count = ?2, online_count = ?3 WHERE chat_id = ?1",
+            rusqlite::params![chat_id, subscribers, online],
+        ).map_err(|e| MimirError::Io(format!("set_group_chat_counts: {e}")))?;
+        Ok(())
+    }
+
     pub fn set_group_chat_read_only(&self, chat_id: i64, read_only: bool) -> Result<(), MimirError> {
         let conn = self.db();
         conn.execute(
@@ -240,6 +251,7 @@ impl MimirStorage {
 }
 
 fn read_group_chat(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredGroupChat> {
+    let flags: i32 = row.get(14)?;
     Ok(StoredGroupChat {
         chat_id: row.get(0)?,
         name: row.get(1)?,
@@ -255,6 +267,10 @@ fn read_group_chat(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredGroupChat>
         unread_count: row.get(11)?,
         muted: row.get::<_, i32>(12)? != 0,
         read_only: row.get::<_, i32>(13)? != 0,
+        is_channel: (flags & 0x01) != 0,
+        is_public:  (flags & 0x02) != 0,
+        subscriber_count: row.get(15)?,
+        online_count: row.get(16)?,
     })
 }
 

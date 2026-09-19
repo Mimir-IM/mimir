@@ -156,6 +156,9 @@ pub trait MediatorEventListener: Send + Sync {
 
     /// A group chat invitation arrived.
     /// `encrypted_data` is the AES-wrapped shared key (to be decrypted by the recipient).
+    /// `chat_flags` carries the chat kind (`CHAT_FLAG_CHANNEL` / `CHAT_FLAG_PUBLIC`):
+    /// the invite is the only place a private channel can announce itself as one,
+    /// since the joiner never sees a member list to infer it from.
     fn on_push_invite(
         &self,
         invite_id: i64,
@@ -165,6 +168,7 @@ pub trait MediatorEventListener: Send + Sync {
         chat_name: String,
         chat_desc: String,
         chat_avatar: Option<Vec<u8>>,
+        chat_flags: u8,
         encrypted_data: Vec<u8>,
         mediator_pubkey: Vec<u8>,
     );

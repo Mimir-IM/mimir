@@ -333,11 +333,12 @@ impl MediatorEventListener for ReconnectListener {
     fn on_push_invite(
         &self, invite_id: i64, chat_id: i64, from_pubkey: Vec<u8>,
         timestamp: i64, chat_name: String, chat_desc: String,
-        chat_avatar: Option<Vec<u8>>, encrypted_data: Vec<u8>, mediator_pubkey: Vec<u8>,
+        chat_avatar: Option<Vec<u8>>, chat_flags: u8, encrypted_data: Vec<u8>,
+        mediator_pubkey: Vec<u8>,
     ) {
         self.inner.on_push_invite(
             invite_id, chat_id, from_pubkey, timestamp,
-            chat_name, chat_desc, chat_avatar, encrypted_data, mediator_pubkey,
+            chat_name, chat_desc, chat_avatar, chat_flags, encrypted_data, mediator_pubkey,
         );
     }
 
