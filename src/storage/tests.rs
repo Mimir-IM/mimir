@@ -211,6 +211,81 @@ mod tests {
         assert_eq!(s.get_member_count(6001), 0); // gone members excluded
     }
 
+    /// Presence for a member we have not met yet must still stick. A joiner is
+    /// announced and reported online before their member-info push creates the
+    /// local row, so a bare UPDATE silently dropped the flag until the next
+    /// subscribe resynced the member list.
+    #[test]
+    fn member_online_before_row_exists() {
+        let (s, _d) = temp_storage();
+        s.save_group_chat(
+            6002, "Presence Group".into(), "".into(), None,
+            fake_pubkey(0xC0), fake_pubkey(0xC1), vec![0xD0; 32],
+            0,
+        ).unwrap();
+
+        // Online arrives first — nothing has created this member locally yet.
+        s.update_member_online(6002, fake_pubkey(0xC3), true, 1234).unwrap();
+        let m = s.get_member_info(6002, fake_pubkey(0xC3)).unwrap();
+        assert!(m.online);
+        assert_eq!(m.last_seen, 1234);
+
+        // The member-info push then fills in the profile without clearing it.
+        s.update_member_info(6002, fake_pubkey(0xC3), Some("Bob".into()), None, None).unwrap();
+        let m = s.get_member_info(6002, fake_pubkey(0xC3)).unwrap();
+        assert_eq!(m.nickname, "Bob");
+        assert!(m.online);
+        assert_eq!(s.get_member_count(6002), 1, "upsert must not duplicate the row");
+
+        // And going offline still updates in place.
+        s.update_member_online(6002, fake_pubkey(0xC3), false, 5678).unwrap();
+        let m = s.get_member_info(6002, fake_pubkey(0xC3)).unwrap();
+        assert!(!m.online);
+        assert_eq!(m.last_seen, 5678);
+        assert_eq!(m.nickname, "Bob");
+    }
+
+    /// Leaving and rejoining must put the member back in the list. The leave
+    /// soft-deletes the row, and the rejoin announcement is the only signal
+    /// that they are back — without reinstating, `gone` survived until the
+    /// next full member sync and the member stayed invisible.
+    #[test]
+    fn member_rejoin_clears_soft_delete() {
+        let (s, _d) = temp_storage();
+        s.save_group_chat(
+            6003, "Rejoin Group".into(), "".into(), None,
+            fake_pubkey(0xC0), fake_pubkey(0xC1), vec![0xD0; 32],
+            0,
+        ).unwrap();
+
+        s.update_member_info(6003, fake_pubkey(0xC4), Some("Carol".into()), None, None).unwrap();
+        assert_eq!(s.get_member_count(6003), 1);
+
+        s.delete_member(6003, fake_pubkey(0xC4)).unwrap();
+        assert_eq!(s.get_member_count(6003), 0);
+
+        s.reinstate_member(6003, fake_pubkey(0xC4)).unwrap();
+        assert_eq!(s.get_member_count(6003), 1, "rejoin must undo the soft delete");
+        let m = s.get_member_info(6003, fake_pubkey(0xC4)).unwrap();
+        assert!(!m.gone);
+        assert!(!m.banned);
+        assert_eq!(m.nickname, "Carol", "the profile we already had must survive");
+    }
+
+    /// A member announced before we have ever seen them is created outright.
+    #[test]
+    fn reinstate_creates_unknown_member() {
+        let (s, _d) = temp_storage();
+        s.save_group_chat(
+            6004, "Fresh Group".into(), "".into(), None,
+            fake_pubkey(0xC0), fake_pubkey(0xC1), vec![0xD0; 32],
+            0,
+        ).unwrap();
+        s.reinstate_member(6004, fake_pubkey(0xC5)).unwrap();
+        assert_eq!(s.get_member_count(6004), 1);
+        assert!(s.get_member_info(6004, fake_pubkey(0xC5)).is_some());
+    }
+
     // ── Invites ──────────────────────────────────────────────────────────────
 
     #[test]

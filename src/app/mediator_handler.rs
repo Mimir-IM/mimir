@@ -295,7 +295,14 @@ fn handle_system_message(
                 }
                 inner.listener().on_group_members_changed(chat_id);
             }
-            SystemMessage::UserAdded { .. } | SystemMessage::ChatInfoChanged { .. } => {
+            // Reinstate before notifying: the announcement is the only signal
+            // that a rejoining member is back, and their row still carries the
+            // `gone` flag from the leave that preceded it.
+            SystemMessage::UserAdded { target, .. } => {
+                let _ = inner.storage.reinstate_member(chat_id, target.clone());
+                inner.listener().on_group_members_changed(chat_id);
+            }
+            SystemMessage::ChatInfoChanged { .. } => {
                 inner.listener().on_group_members_changed(chat_id);
             }
             SystemMessage::Unknown { .. } => {}

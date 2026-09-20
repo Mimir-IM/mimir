@@ -66,8 +66,8 @@ pub const CMD_CHANGE_MEMBER_STATUS: u8 = 0x55;
 /// Broadcast-only chat: the owner posts, everyone else is read-only. No
 /// presence, no member list, no member info — see `CMD_GET_CHAT_STATS`.
 pub const CHAT_FLAG_CHANNEL: u8 = 0x01;
-/// Anyone holding the invite link may join without an invite. Only valid
-/// together with `CHAT_FLAG_CHANNEL`.
+/// Anyone holding the invite link may join without an invite. Valid on both
+/// kinds: a public channel gains subscribers, a public group members.
 pub const CHAT_FLAG_PUBLIC:  u8 = 0x02;
 
 // ── Push "command" IDs (appear in reqId field of server-initiated frames) ─────

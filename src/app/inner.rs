@@ -28,6 +28,12 @@ pub trait AppEventListener: Send + Sync {
     fn on_group_message_received(&self, chat_id: i64, message_id: i64, msg_type: i32, reply_to: i64);
     fn on_group_message_deleted(&self, chat_id: i64, guid: i64);
     fn on_group_message_delivered(&self, chat_id: i64, guid: i64);
+    /// A backlog sync stored messages for a chat: on joining, and whenever we
+    /// catch up after a reconnect. The rows are already in storage, and unlike
+    /// live pushes they arrive without a per-message callback, so an open chat
+    /// has no other way to learn about them. Fires once per sync, only when
+    /// something was actually stored.
+    fn on_group_history_synced(&self, chat_id: i64);
 
     // Outgoing message has been persisted locally (before upload/dispatch).
     // `is_group` selects the meaning of `target_id`: contact_id for P2P,

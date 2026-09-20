@@ -206,6 +206,7 @@ fn sync_missed_messages(inner: &AppInner, chat_id: i64, mediator_pubkey: &[u8]) 
 
     info!("Syncing chat {chat_id}: local={local_last}, server={server_last}");
     let mut from_id = local_last;
+    let mut stored = 0usize;
     loop {
         let batch = match mediator.get_messages_since(mediator_pubkey.to_vec(), chat_id, from_id, 100) {
             Ok(b) => b,
@@ -214,55 +215,69 @@ fn sync_missed_messages(inner: &AppInner, chat_id: i64, mediator_pubkey: &[u8]) 
         let batch_len = batch.len();
         for msg in batch {
             let mid = msg.message_id;
-            process_synced_message(inner, &chat, msg);
+            if process_synced_message(inner, &chat, msg) {
+                stored += 1;
+            }
             from_id = from_id.max(mid);
         }
         if batch_len < 100 {
             break;
         }
     }
+
+    // Backlog messages are written straight to storage without the
+    // per-message callback a live push carries, so a chat that is already on
+    // screen — the one the join screen just opened — would otherwise render
+    // from an empty table and never hear that history arrived.
+    if stored > 0 {
+        info!("group {chat_id}: history sync stored {stored} message(s)");
+        inner.listener().on_group_history_synced(chat_id);
+    }
 }
 
+/// Returns true when the message was stored — a dropped, duplicate or
+/// unverifiable message must not make the sync claim it fetched history.
 fn process_synced_message(
     inner: &AppInner, chat: &crate::storage::StoredGroupChat,
     msg: crate::types::GroupMessage,
-) {
+) -> bool {
     let chat_id = chat.chat_id;
     let shared_key = &chat.shared_key;
     let mediator_pubkey = &chat.mediator_pubkey;
     // System message check.
     if &msg.author == mediator_pubkey {
-        handle_synced_system_msg(inner, chat_id, &msg);
-        return;
+        return handle_synced_system_msg(inner, chat_id, &msg);
     }
 
     // Decrypt.
     let decrypted = match crypto::decrypt_message_internal(&msg.data, shared_key) {
         Ok(d) => d,
-        Err(_) => return,
+        Err(_) => return false,
     };
     let payload = match messages::deserialize_group_payload(decrypted) {
         Ok(p) => p,
-        Err(_) => return,
+        Err(_) => return false,
     };
 
     if inner.storage.check_group_message_exists(chat_id, payload.guid) {
-        return;
+        return false;
     }
 
     if !super::verify_group_author(chat, &msg.author, &payload) {
-        return;
+        return false;
     }
 
     let validated = messages::validate_message_data(payload.data, payload.msg_type);
-    let _ = inner.storage.add_group_message(
+    inner.storage.add_group_message(
         chat_id, msg.message_id, payload.guid, msg.author, &inner.my_pubkey,
         payload.send_time, payload.msg_type, false,
         validated, payload.reply_to, true,
-    );
+    ).is_ok()
 }
 
-fn handle_synced_system_msg(inner: &AppInner, chat_id: i64, msg: &crate::types::GroupMessage) {
+/// Returns true when the system message was stored. A deletion event removes
+/// a row rather than adding one, so it reports false.
+fn handle_synced_system_msg(inner: &AppInner, chat_id: i64, msg: &crate::types::GroupMessage) -> bool {
     if let Ok(sys) = messages::parse_system_message(msg.data.clone()) {
         use crate::messages::SystemMessage;
         match &sys {
@@ -271,7 +286,10 @@ fn handle_synced_system_msg(inner: &AppInner, chat_id: i64, msg: &crate::types::
             }
             SystemMessage::MessageDeleted { guid, .. } => {
                 inner.storage.delete_group_message_by_guid(chat_id, *guid);
-                return;
+                return false;
+            }
+            SystemMessage::UserAdded { target, .. } => {
+                let _ = inner.storage.reinstate_member(chat_id, target.clone());
             }
             SystemMessage::UserLeft { user } => {
                 let _ = inner.storage.delete_member(chat_id, user.clone());
@@ -289,10 +307,10 @@ fn handle_synced_system_msg(inner: &AppInner, chat_id: i64, msg: &crate::types::
             _ => {}
         }
     }
-    let _ = inner.storage.add_group_message(
+    inner.storage.add_group_message(
         chat_id, msg.message_id, msg.guid, msg.author.clone(), &inner.my_pubkey,
         msg.timestamp, 1000, true, msg.data.clone(), 0, true,
-    );
+    ).is_ok()
 }
 
 pub(crate) fn resend_undelivered(inner: &AppInner, chat_id: i64, mediator_pubkey: &[u8]) {

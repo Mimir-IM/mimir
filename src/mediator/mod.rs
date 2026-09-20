@@ -193,7 +193,8 @@ impl MediatorNode {
         })
     }
 
-    /// Join a public channel by id. Idempotent: joining twice succeeds.
+    /// Join a public chat by id — channel or group. Idempotent: joining
+    /// twice succeeds.
     pub fn join_chat(&self, mediator_pubkey: Vec<u8>, chat_id: i64) -> Result<ChannelInfo, MimirError> {
         let key = to_key32(&mediator_pubkey)?;
         self.rt.block_on(async move {
@@ -202,7 +203,7 @@ impl MediatorNode {
         })
     }
 
-    /// Describe a public channel without joining it.
+    /// Describe a public chat without joining it.
     pub fn get_chat_info(&self, mediator_pubkey: Vec<u8>, chat_id: i64) -> Result<ChannelInfo, MimirError> {
         let key = to_key32(&mediator_pubkey)?;
         self.rt.block_on(async move {

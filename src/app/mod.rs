@@ -578,8 +578,16 @@ impl MimirApp {
     /// `get_default_mediator()`, but a UI may offer a per-chat picker. The
     /// mediator is registered as a side effect, so a chat can be created on a
     /// freshly-typed pubkey without a separate `add_mediator` call.
-    pub fn create_group(&self, mediator_pubkey: Vec<u8>, name: String, description: String, avatar: Option<Vec<u8>>) -> Result<i64, MimirError> {
-        self.create_chat_of_kind(mediator_pubkey, name, description, avatar, 0)
+    ///
+    /// A `public` group can be joined by anyone holding its invite link,
+    /// which carries the shared key in its fragment — so the mediator can
+    /// read a public group's messages, and so can anyone the link reaches.
+    /// A private group is grown by invite and keeps its key pairwise. The
+    /// choice is made here and never changes: the mediator stores a chat's
+    /// kind at creation and has no command to alter it.
+    pub fn create_group(&self, mediator_pubkey: Vec<u8>, name: String, description: String, avatar: Option<Vec<u8>>, public: bool) -> Result<i64, MimirError> {
+        let flags = if public { CHAT_FLAG_PUBLIC } else { 0 };
+        self.create_chat_of_kind(mediator_pubkey, name, description, avatar, flags)
     }
 
     /// Create a channel: a broadcast chat where only we can post.
@@ -627,7 +635,8 @@ impl MimirApp {
     /// Look up a public channel by link without joining it, so the user can
     /// see what they are being offered before committing. Reaching the
     /// mediator already exposes our key to its operator, but nothing is
-    /// stored and no membership row is created.
+    /// stored and no membership row is created. Works for a public group
+    /// too; `preview_public_group` is the kind-checked wrapper for those.
     pub fn preview_public_channel(&self, mediator_pubkey: Vec<u8>, chat_id: i64) -> Result<ChannelInfo, MimirError> {
         let mediator = self.inner.mediator().ok_or(MimirError::Connection("no mediator".into()))?;
         if mediator_pubkey.len() != 32 {
@@ -653,6 +662,12 @@ impl MimirApp {
         let _ = self.inner.storage.add_mediator(mediator_pk.clone(), String::new());
 
         let info = mediator.join_chat(mediator_pk.clone(), chat_id)?;
+        // A group's link joined through the channel path would land as a
+        // read-only chat with no member list — refuse rather than store a
+        // broken row.
+        if info.flags & CHAT_FLAG_CHANNEL == 0 {
+            return Err(MimirError::Protocol("this link points to a group, not a channel".into()));
+        }
 
         self.inner.storage.save_group_chat(
             info.chat_id, info.name, info.description, info.avatar,
@@ -663,6 +678,58 @@ impl MimirApp {
         let _ = self.inner.storage.set_group_chat_read_only(info.chat_id, true);
         let _ = self.inner.storage.set_group_chat_counts(info.chat_id, info.subscribers as i32, 0);
 
+        let inner = self.inner.clone();
+        let mpk = mediator_pk.clone();
+        std::thread::spawn(move || {
+            group_ops::subscribe_and_sync(&inner, chat_id, &mpk);
+        });
+
+        Ok(info.chat_id)
+    }
+
+    /// Look up a public group by link without joining it — the group twin of
+    /// `preview_public_channel`, and the same caveat applies: reaching the
+    /// mediator shows it our key, but nothing is stored and no membership row
+    /// is created.
+    pub fn preview_public_group(&self, mediator_pubkey: Vec<u8>, chat_id: i64) -> Result<ChannelInfo, MimirError> {
+        let info = self.preview_public_channel(mediator_pubkey, chat_id)?;
+        if info.flags & CHAT_FLAG_CHANNEL != 0 {
+            return Err(MimirError::Protocol("this link points to a channel, not a group".into()));
+        }
+        Ok(info)
+    }
+
+    /// Join a public group from an invite link.
+    ///
+    /// Unlike a channel subscriber, the joiner becomes an ordinary member who
+    /// may post — the mediator grants the same permissions an invite would.
+    /// `shared_key` comes from the link fragment, so everyone the link reaches
+    /// can read the group, the mediator included. Returns the chat id.
+    pub fn join_public_group(&self, mediator_pubkey: Vec<u8>, chat_id: i64, shared_key: Vec<u8>) -> Result<i64, MimirError> {
+        let mediator = self.inner.mediator().ok_or(MimirError::Connection("no mediator".into()))?;
+        if mediator_pubkey.len() != 32 {
+            return Err(MimirError::Protocol("mediator pubkey must be 32 bytes".into()));
+        }
+        if shared_key.len() != 32 {
+            return Err(MimirError::Protocol("shared key must be 32 bytes".into()));
+        }
+        let mediator_pk = mediator_pubkey;
+        let _ = self.inner.storage.add_mediator(mediator_pk.clone(), String::new());
+
+        let info = mediator.join_chat(mediator_pk.clone(), chat_id)?;
+        if info.flags & CHAT_FLAG_CHANNEL != 0 {
+            return Err(MimirError::Protocol("this link points to a channel, not a group".into()));
+        }
+
+        self.inner.storage.save_group_chat(
+            info.chat_id, info.name, info.description, info.avatar,
+            mediator_pk.clone(), info.owner_pubkey, shared_key,
+            (info.flags | CHAT_FLAG_PUBLIC) as i32,
+        )?;
+        let _ = self.inner.storage.set_group_chat_counts(info.chat_id, info.subscribers as i32, 0);
+
+        // Subscribing syncs the member list, which a group has and a channel
+        // does not — so the new member sees who else is here right away.
         let inner = self.inner.clone();
         let mpk = mediator_pk.clone();
         std::thread::spawn(move || {

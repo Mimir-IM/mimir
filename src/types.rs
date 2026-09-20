@@ -86,8 +86,8 @@ pub struct ChatStats {
     pub online:      u32,
 }
 
-/// A public channel as the mediator describes it — returned both when we look
-/// one up by link and when we join it.
+/// A public chat — channel or group — as the mediator describes it, returned
+/// both when we look one up by link and when we join it.
 #[derive(Debug, Clone)]
 pub struct ChannelInfo {
     pub chat_id:      i64,

@@ -106,8 +106,9 @@ dictionary GroupMemberInfo {
     i64     timestamp;
 };
 
-/// A public channel as the mediator describes it, before or after joining.
-/// `flags` mirrors the chat kind bits: 1 = channel, 2 = public.
+/// A public chat — channel or group — as the mediator describes it, before
+/// or after joining. `flags` mirrors the chat kind bits: 1 = channel,
+/// 2 = public.
 dictionary ChannelInfo {
     i64    chat_id;
     string name;
@@ -417,6 +418,9 @@ callback interface AppEventListener {
     void on_group_message_received(i64 chat_id, i64 message_id, i32 msg_type, i64 reply_to);
     void on_group_message_deleted(i64 chat_id, i64 guid);
     void on_group_message_delivered(i64 chat_id, i64 guid);
+    /// A backlog sync stored messages for this chat (join, or catch-up after a
+    /// reconnect). Rows are already in storage; an open chat should re-query.
+    void on_group_history_synced(i64 chat_id);
 
     /// Outgoing message has been persisted locally — fires after the DB insert
     /// but before file-server upload / peer / mediator dispatch. Lets the UI
@@ -544,7 +548,9 @@ interface MimirApp {
     void leave_group_call();
 
     // Groups (network-side ops)
-    [Throws=MimirError] i64 create_group(bytes mediator_pubkey, string name, string description, bytes? avatar);
+    /// Create a group chat. A public one is joinable by link alone, without
+    /// an invite; the kind is fixed at creation.
+    [Throws=MimirError] i64 create_group(bytes mediator_pubkey, string name, string description, bytes? avatar, boolean public);
     /// Create a broadcast channel. A public one is joinable by link alone.
     [Throws=MimirError] i64 create_channel(bytes mediator_pubkey, string name, string description, bytes? avatar, boolean public);
     /// Describe a public channel without joining it, for the confirm screen
@@ -553,6 +559,12 @@ interface MimirApp {
     /// Join a public channel from an invite link. `shared_key` comes from the
     /// link fragment and is never sent to the mediator.
     [Throws=MimirError] i64 join_public_channel(bytes mediator_pubkey, i64 chat_id, bytes shared_key);
+    /// Describe a public group without joining it. Same as the channel call,
+    /// but refuses a link that turns out to point at a channel.
+    [Throws=MimirError] ChannelInfo preview_public_group(bytes mediator_pubkey, i64 chat_id);
+    /// Join a public group from an invite link. The joiner becomes a full
+    /// member who may post, unlike a channel subscriber.
+    [Throws=MimirError] i64 join_public_group(bytes mediator_pubkey, i64 chat_id, bytes shared_key);
     /// Pull fresh subscriber/online counts and cache them on the chat row.
     [Throws=MimirError] ChatStats refresh_chat_stats(i64 chat_id);
     [Throws=MimirError] i64 send_group_message(i64 chat_id, i64 guid, i64 reply_to, i64 send_time, i32 msg_type, bytes data);

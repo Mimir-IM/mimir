@@ -298,9 +298,9 @@ impl MediatorClient {
         })
     }
 
-    /// `CMD_JOIN_CHAT` — self-service join of a public channel. The shared key
-    /// is not involved: it travels in the invite link, never through the
-    /// mediator.
+    /// `CMD_JOIN_CHAT` — self-service join of a public chat, channel or
+    /// group. The shared key is not involved: it travels in the invite link,
+    /// never through the mediator.
     pub async fn join_chat(&self, chat_id: i64) -> Result<ChannelInfo, MimirError> {
         let mut p = Vec::new();
         write_tlv_i64(&mut p, TAG_CHAT_ID, chat_id);
@@ -309,8 +309,8 @@ impl MediatorClient {
         Self::parse_channel_info(&resp.payload, chat_id)
     }
 
-    /// `CMD_GET_CHAT_INFO` — describe a public channel without joining it.
-    /// Public channels only; anything else is refused by the mediator.
+    /// `CMD_GET_CHAT_INFO` — describe a public chat without joining it.
+    /// Public chats only; anything else is refused by the mediator.
     pub async fn get_chat_info(&self, chat_id: i64) -> Result<ChannelInfo, MimirError> {
         let mut p = Vec::new();
         write_tlv_i64(&mut p, TAG_CHAT_ID, chat_id);

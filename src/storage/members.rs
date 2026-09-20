@@ -159,12 +159,48 @@ impl MimirStorage {
         Ok(())
     }
 
+    /// Record a member's presence, creating the row if we have not met them yet.
+    ///
+    /// An upsert rather than a bare UPDATE because of the order a join arrives
+    /// in: the mediator announces the new member and reports them online before
+    /// anything creates their local row — that only happens tens of
+    /// milliseconds later, when their member-info push lands. An UPDATE matched
+    /// nothing and the flag was lost until the next subscribe resynced the
+    /// member list. `permissions` is left at the column default here; the next
+    /// `get_members` sync is what carries the authoritative value.
+    ///
+    /// `updated_at` is deliberately not touched on conflict: it tracks when a
+    /// member's *profile* last changed (that is what `get_latest_member_update`
+    /// reports), and a presence blip is not a profile change.
     pub fn update_member_online(&self, chat_id: i64, pubkey: Vec<u8>, online: bool, last_seen: i64) -> Result<(), MimirError> {
         let conn = self.db();
+        let now = now_ms();
         conn.execute(
-            "UPDATE group_members SET online = ?1, last_seen = ?2 WHERE chat_id = ?3 AND pubkey = ?4",
-            rusqlite::params![online as i32, last_seen, chat_id, &pubkey],
+            "INSERT INTO group_members (chat_id, pubkey, online, last_seen, joined_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5)
+             ON CONFLICT(chat_id, pubkey) DO UPDATE SET
+                 online = excluded.online, last_seen = excluded.last_seen",
+            rusqlite::params![chat_id, &pubkey, online as i32, last_seen, now],
         ).map_err(|e| MimirError::Io(format!("update_member_online: {e}")))?;
+        Ok(())
+    }
+
+    /// Record a member the mediator has announced as added, creating the row
+    /// if we have not met them yet and clearing a stale soft-delete.
+    ///
+    /// The counterpart to [`Self::delete_member`]: without it a member who
+    /// leaves and rejoins stays hidden, because `gone` is only ever cleared by
+    /// the next full `get_members` sync. `permissions` is left at the column
+    /// default — the announcement does not carry one, and both join paths
+    /// (invite accept and public link) grant exactly that on the mediator.
+    pub fn reinstate_member(&self, chat_id: i64, pubkey: Vec<u8>) -> Result<(), MimirError> {
+        let conn = self.db();
+        conn.execute(
+            "INSERT INTO group_members (chat_id, pubkey, joined_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(chat_id, pubkey) DO UPDATE SET gone = 0, banned = 0",
+            rusqlite::params![chat_id, &pubkey, now_ms()],
+        ).map_err(|e| MimirError::Io(format!("reinstate_member: {e}")))?;
         Ok(())
     }
 
